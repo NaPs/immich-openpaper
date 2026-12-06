@@ -1,0 +1,186 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CLOUDRON_CLI_VERSION: "9.0.5"
+  RUFF_VERSION: "0.17.6"
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Python (ruff)
+        run: |
+          pip install "ruff==${RUFF_VERSION}"
+          ruff check --output-format=github .
+      - name: Shell scripts (shellcheck)
+        run: shellcheck start.sh tests/smoke.sh
+
+  package:
+    name: Cloudron package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - run: npm install --global "cloudron@${CLOUDRON_CLI_VERSION}"
+      - name: Manifest, description, changelog and post-install message (dry run of a release)
+        run: |
+          tmp=$(mktemp -d)
+          cp CloudronManifest.json DESCRIPTION.md CHANGELOG POSTINSTALL.md logo.png "$tmp/"
+          echo '{"stable": true, "versions": {}}' > "$tmp/CloudronVersions.json"
+          cd "$tmp"
+          cloudron versions add --image example.com/immich-openpaper:dry-run
+          cloudron versions verify
+      - name: Published versions
+        run: |
+          if python3 -c 'import json,sys; sys.exit(0 if json.load(open("CloudronVersions.json"))["versions"] else 1)'; then
+            cloudron versions verify
+          else
+            echo "No version published yet"
+          fi
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: immich-openpaper:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: End-to-end tests, inside the image
+        run: >-
+          docker run --rm --read-only --tmpfs /tmp --user 1000:1000
+          -v "$PWD/tests:/app/code/tests:ro" immich-openpaper:test python -m tests.test_e2e
+      - name: Smoke test of the container (start.sh, read-only root, graceful shutdown)
+        run: tests/smoke.sh immich-openpaper:test
+
+  publish:
+    name: Publish the image
+    needs: [lint, package, test]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Release checks
+        id: version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("CloudronManifest.json"))["version"])')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "::error::tag $GITHUB_REF_NAME does not match manifest version $version"; exit 1; }
+          grep -q "^\[$version\]$" CHANGELOG || { echo "::error::no [$version] section in CHANGELOG"; exit 1; }
+          for url in $(python3 -c 'import json; m=json.load(open("CloudronManifest.json")); print(m["iconUrl"], *m["mediaLinks"])'); do
+            curl -fsSI "$url" >/dev/null || { echo "::error::$url is not reachable"; exit 1; }
+          done
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=edge,branch=main
+            type=sha,format=long
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          labels: |
+            org.opencontainers.image.title=immich-openpaper
+            org.opencontainers.image.licenses=MIT
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64  # the Cloudron base images are amd64 only
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+
+  release:
+    name: Release (CloudronVersions.json, GitHub release)
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.publish.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: default-branch
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - run: npm install --global "cloudron@${CLOUDRON_CLI_VERSION}"
+      - name: The image must be pullable without credentials (Cloudron pulls it anonymously)
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${VERSION}"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          docker buildx imagetools inspect "$image" >/dev/null || {
+            echo "::error::$image cannot be pulled anonymously: make the GHCR package public (Package settings → Change visibility)"
+            exit 1
+          }
+      - name: Add the version to CloudronVersions.json on the default branch
+        run: |
+          cp default-branch/CloudronVersions.json CloudronVersions.json
+          cloudron versions add --image "$IMAGE"
+          cloudron versions verify
+          cp CloudronVersions.json default-branch/CloudronVersions.json
+          cd default-branch
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add CloudronVersions.json
+          git commit -m "Publish ${VERSION} in CloudronVersions.json"
+          git push
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v v="[$VERSION]" '$0 == v {found=1; next} /^\[/ {found=0} found' CHANGELOG > notes.md
+          { echo; echo "Docker image: \`${IMAGE}\`"; } >> notes.md
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag

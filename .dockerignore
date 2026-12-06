@@ -1,0 +1,9 @@
+.git
+.github
+docs
+tests
+**/__pycache__
+**/*.pyc
+.venv
+.ruff_cache
+CloudronVersions.json

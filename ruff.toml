@@ -1,0 +1,10 @@
+line-length = 120
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = [
+    "E731",   # lambda assignments are fine for tiny callbacks
+    "B008",   # FastAPI's Depends() in argument defaults is the idiomatic pattern
+    "UP017",  # keep datetime.timezone.utc, explicit enough
+]
