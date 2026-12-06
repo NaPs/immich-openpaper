@@ -1,2 +1,7 @@
+[0.2.0]
+* Shared albums: the photos of every album member now take part in the rotation
+* The counters live in /app/data/stats.json instead of the Immich asset metadata (imported at the first start)
+* The Immich API key only needs read permissions: album.read, asset.read, asset.view, face.read
+
 [0.1.0]
 * Initial release

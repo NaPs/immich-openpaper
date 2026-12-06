@@ -30,7 +30,6 @@ class Candidate:
     last_shown: datetime | None = None
     width: int | None = None
     height: int | None = None
-    owner_id: str | None = None
 
     def wear(self, skip_penalty: float) -> float:
         return self.shown + skip_penalty * self.skipped

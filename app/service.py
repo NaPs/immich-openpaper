@@ -1,6 +1,6 @@
 """Frame logic: which image to serve, when to change it, pre-rendered buffer.
 
-Immich is the only source of truth (counters live in the asset metadata).
+Immich holds the photos; the display counters live in DATA_DIR/stats.json (see stats.py).
 The frame itself knows which photo it shows: the ETag we send it holds the asset
 id and the start of the photo's period, and the frame sends it back on every
 wake-up in If-None-Match. The files of the cache/ directory are only a disposable
@@ -24,9 +24,10 @@ from datetime import datetime, timedelta, timezone
 import httpx
 
 from .config import Config
-from .immich import OPTIONAL_PERMISSIONS, REQUIRED_PERMISSIONS, Immich, NotWritable
+from .immich import REQUIRED_PERMISSIONS, Immich
 from .render import DISPLAY_SIZES, RenderOptions, render
 from .selector import Candidate, SelectionParams, choose
+from .stats import StatsStore
 
 log = logging.getLogger(__name__)
 
@@ -88,11 +89,10 @@ class FrameService:
         self._bg: asyncio.Task | None = None
         self._bg_display = cfg.default_display
         self._wake = asyncio.Event()
-        self._pending: list[dict] = self._load_pending()
+        self.stats = StatsStore(os.path.join(cfg.data_dir, "stats.json"))
         self._checked = False
-        self.my_user_id: str | None = None
         self.permission_problems: list[str] = []
-        self._not_writable: set[str] = set()       # Immich refused the write (photo of another user)
+        self.stats_error: str | None = None
         self._bad: dict[str, datetime] = {}         # unreadable photos, temporarily left out
         self.telemetry: dict = {}
         self.last_error: str | None = None
@@ -166,16 +166,6 @@ class FrameService:
         except OSError:
             return None
 
-    def _load_pending(self) -> list[dict]:
-        try:
-            with open(self._path("pending", "json")) as f:
-                return [u for u in json.load(f) if isinstance(u, dict) and u.get("asset_id")]
-        except (OSError, ValueError, TypeError):
-            return []
-
-    def _save_pending(self) -> None:
-        self._write(self._path("pending", "json"), json.dumps(self._pending).encode())
-
     # ------------------------------------------------------------------ selection / rendering
 
     def render_options(self, display: str) -> RenderOptions:
@@ -189,17 +179,10 @@ class FrameService:
             w, h = h, w
         return h > w
 
-    def _readonly(self, c: Candidate) -> bool:
-        """Counters cannot be written: the photo cannot take part in the rotation."""
-        if c.id in self._not_writable:
-            return True
-        return bool(self.my_user_id and c.owner_id and c.owner_id != self.my_user_id)
-
     def _selectable(self) -> list[Candidate]:
         cands = self._candidates or []
         now = datetime.now(timezone.utc)
-        ok = [c for c in cands if not self._readonly(c)
-              and not (c.id in self._bad and now - self._bad[c.id] < BAD_ASSET_TTL)]
+        ok = [c for c in cands if not (c.id in self._bad and now - self._bad[c.id] < BAD_ASSET_TTL)]
         return ok or cands
 
     def _has_alternative(self) -> bool:
@@ -208,11 +191,38 @@ class FrameService:
 
     async def candidates(self, fresh: bool = False) -> list[Candidate]:
         if fresh or self._candidates is None:
-            self._candidates = await self.immich.candidates(self.cfg.immich_album)
-            readonly = sum(1 for c in self._candidates if self._readonly(c))
-            log.info("album: %d photos%s", len(self._candidates),
-                     f", {readonly} of other users (left out)" if readonly else "")
+            cands = await self.immich.candidates(self.cfg.immich_album)
+            if not self.stats.legacy_imported:
+                await self._import_legacy_counters(cands)
+            for c in cands:
+                c.shown, c.skipped, c.last_shown = self.stats.get(c.id)
+            self._candidates = cands
+            log.info("album: %d photos", len(cands))
         return self._candidates
+
+    async def _import_legacy_counters(self, cands: list[Candidate]) -> None:
+        """First start after 0.1.x: take over the counters it stored in the Immich metadata (once)."""
+        found = await self.immich.legacy_counters([c.id for c in cands])
+        for asset_id, value in found.items():
+            self.stats.merge_imported(asset_id, value)
+        self.stats.legacy_imported = True
+        self.stats.save()
+        if found:
+            log.info("counters of %d photo(s) imported from the Immich metadata %r", len(found),
+                     self.cfg.metadata_key)
+
+    def _count(self, asset_id: str, **change) -> None:
+        """Update the counters of a photo: file, and the copy of the album in memory."""
+        self.stats.record(asset_id, **change)
+        for c in self._candidates or []:
+            if c.id == asset_id:
+                c.shown, c.skipped, c.last_shown = self.stats.get(asset_id)
+        try:
+            self.stats.save()
+            self.stats_error = None
+        except OSError as exc:  # full or read-only disk: the frame must still get its photo
+            self.stats_error = f"cannot save the counters: {exc}"
+            log.error("%s", self.stats_error)
 
     async def pick(self, display: str, exclude: str | None, fresh: bool) -> Candidate:
         c = self.cfg
@@ -248,7 +258,7 @@ class FrameService:
         return n
 
     def kick(self, display: str) -> None:
-        """Start (or wake up) the background task: Immich writes, then buffer preparation."""
+        """Start (or wake up) the background task: buffer preparation."""
         self._bg_display = display
         self._wake.set()
         if self._bg is None or self._bg.done():
@@ -260,11 +270,6 @@ class FrameService:
             errors = []
             if not self._checked:
                 await self._self_check()
-            try:
-                await self._flush_updates()
-            except Exception as exc:
-                errors.append(f"writing counters: {type(exc).__name__}: {exc}")
-                log.warning("writing counters to Immich failed: %s", exc)
             display = self._bg_display
             if not self.usable_next(display):
                 try:
@@ -275,7 +280,7 @@ class FrameService:
                                 exc_info=not isinstance(exc, httpx.HTTPError))
             if not errors:
                 self.last_error = None
-                if not self._pending and self.usable_next(self._bg_display):
+                if self.usable_next(self._bg_display):
                     return
                 continue
             self.last_error = "; ".join(errors)
@@ -294,13 +299,9 @@ class FrameService:
             missing = [p for p in REQUIRED_PERMISSIONS if p not in perms]
             if missing:
                 problems.append("missing permissions on the Immich API key: " + ", ".join(missing))
-            if any(p not in perms for p in OPTIONAL_PERMISSIONS):
-                log.info("no user.read permission: photos of other users are only left out after a first "
-                         "failed write of their counters")
         for p in problems:
             log.error(p)
         self.permission_problems = problems
-        self.my_user_id = await self.immich.my_user_id()
 
     async def _prepare_next(self, display: str) -> None:
         current_id = self.current.asset_id if self.current else None
@@ -320,28 +321,6 @@ class FrameService:
         self.next = Slot(chosen.id, display)
         self._save_slot("next", self.next, bmp)
         log.info("buffer ready: %s (%s)", chosen.id, display)
-
-    async def _flush_updates(self) -> None:
-        while self._pending:
-            u = self._pending[0]
-            try:
-                await self.immich.bump(u["asset_id"], shown=u.get("shown", 0), skipped=u.get("skipped", 0),
-                                       when=datetime.fromisoformat(u["when"]) if u.get("when") else None)
-                for c in self._candidates or []:  # keep the local copy consistent without reloading
-                    if c.id == u["asset_id"]:
-                        c.shown += u.get("shown", 0)
-                        c.skipped += u.get("skipped", 0)
-            except NotWritable as exc:
-                self._not_writable.add(u["asset_id"])
-                log.warning("Immich refuses to store the counters of %s (%s): photo of another user, or "
-                            "deleted. It is left out of the rotation.", u["asset_id"], exc)
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code not in (400, 404, 422):
-                    raise  # 401/403 (API key), 5xx…: keep the update for later
-                log.error("update dropped for %s: HTTP %s %s", u["asset_id"],
-                          exc.response.status_code, exc.response.text[:200])
-            self._pending.pop(0)
-            self._save_pending()
 
     async def _wait_for_next(self, display: str, timeout: float) -> bool:
         loop = asyncio.get_running_loop()
@@ -379,10 +358,9 @@ class FrameService:
         self._save_slot("current", new, bmp)
         self._remove(self._path("next", "json"), self._path("next", "bmp"))
         self.current, self.next = new, None
-        self._pending.append({"asset_id": new.asset_id, "shown": 1, "when": now.isoformat()})
+        self._count(new.asset_id, shown=1, when=now)
         if skip and previous and previous.asset_id != new.asset_id:
-            self._pending.append({"asset_id": previous.asset_id, "skipped": 1})
-        self._save_pending()
+            self._count(previous.asset_id, skipped=1)
         log.info("%s: %s -> %s", "skip" if skip else "new photo",
                  previous.asset_id if previous else None, new.asset_id)
         self.kick(new.display)
@@ -475,10 +453,8 @@ class FrameService:
         start, end = self.period_bounds(now)
         cands = self._candidates
         warnings = list(self.permission_problems)
-        if cands is not None:
-            readonly = sum(1 for c in cands if self._readonly(c))
-            if readonly:
-                warnings.append(f"{readonly} photo(s) of other users left out (counters cannot be written)")
+        if self.stats_error:
+            warnings.append(self.stats_error)
         bad = [k for k, t in self._bad.items() if datetime.now(timezone.utc) - t < BAD_ASSET_TTL]
         if bad:
             warnings.append("unreadable photos left out for 6 h: " + ", ".join(bad))
@@ -487,12 +463,11 @@ class FrameService:
             "period": [start.isoformat(timespec="minutes"), end.isoformat(timespec="minutes")],
             "current": asdict(self.current) if self.current else None,
             "next": asdict(self.next) if self.next else None,
-            "pendingImmichUpdates": len(self._pending),
             "lastError": self.last_error,
             "warnings": warnings,
             "frame": self.telemetry,
             "album": None if cands is None else {
                 "photos": len(cands),
-                "neverShown": sum(1 for c in cands if c.shown == 0 and not self._readonly(c)),
+                "neverShown": sum(1 for c in cands if c.shown == 0),
             },
         }

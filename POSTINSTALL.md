@@ -1,8 +1,8 @@
 This app has no web interface: it serves one image a day to a paperlesspaper OpenPaper frame
 running the offline firmware.
 
-1. Create an Immich API key (*Account Settings → API Keys*) with the account that **owns** the photos,
-   with the permissions `album.read`, `asset.read`, `asset.view`, `asset.update`, `face.read` and `user.read`.
+1. Create an Immich API key (*Account Settings → API Keys*) with an account that can see the album
+   (its owner or a member), with the read-only permissions `album.read`, `asset.read`, `asset.view` and `face.read`.
 2. Open the **File manager** of this app, edit `/app/data/env` (set `IMMICH_URL`, `IMMICH_API_KEY`,
    `IMMICH_ALBUM` and `TIMEZONE`), then **restart** the app.
 3. In the frame settings (offline firmware Web UI, *Gerät* tab), set:

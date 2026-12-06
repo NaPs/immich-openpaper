@@ -51,7 +51,7 @@ class Config:
         self.immich_api_key = get("IMMICH_API_KEY") or ""
         # Album name or id
         self.immich_album = get("IMMICH_ALBUM") or ""
-        # Asset metadata key holding the counters
+        # Asset metadata key where 0.1.x stored the counters (imported once, see stats.py)
         self.metadata_key = get("METADATA_KEY") or "photoframe"
 
         # --- Frame access (HTTP Basic Auth) ---

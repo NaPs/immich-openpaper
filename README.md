@@ -14,7 +14,8 @@ goes back to sleep until the next change. **One wake-up a day**, for the longest
 - **Daily change** at a fixed time (`CHANGE_TIME`, 2:00 by default).
 - **Rotation**: the least shown photos come first, new and recent photos are preferred.
 - **Frame button = next photo**: the skipped photo comes back less often.
-- **No database**: counters are stored in Immich itself, as asset metadata (invisible in the Immich UI).
+- **Shared albums**: the photos of every member of the album take part; the Immich API key is read-only.
+- **No database**: the counters live in a small JSON file, `/app/data/stats.json`, part of the app backups.
 - **Pre-rendered buffer**: tomorrow's photo is ready in advance; the frame gets it in milliseconds.
 
 Works with the 7.3" (800×480) and 13.3" (1200×1600) frames.
@@ -92,14 +93,11 @@ Put it behind an HTTPS reverse proxy. The frame password is generated in `/app/d
 
 ### Immich API key
 
-In Immich: *Account Settings → API Keys*, with the account that **owns** the photos of the album.
-Permissions: `album.read`, `asset.read`, `asset.view`, `asset.update`, `face.read`, and `user.read`
-(recommended: it lets the app leave out photos of other users right away).
+In Immich: *Account Settings → API Keys*, with an account that can see the album (its owner or a member).
+Permissions, all read-only: `album.read`, `asset.read`, `asset.view`, `face.read`.
 At start-up, the app checks the permissions of the key and reports the missing ones in the logs and in `/status`.
 
-Immich only lets the **owner** of a photo write its metadata. Photos of other users in the album (partner sharing,
-shared album) cannot take part in the rotation: they are left out (right away with `user.read`, otherwise after
-their first display) and reported in `/status`.
+The photos added by every member of a shared album take part in the rotation: the app never writes to Immich.
 
 ### Frame settings
 
@@ -137,7 +135,7 @@ The **Prüfen** button checks that the frame accepts the image.
 | `CONTRAST` | `0.15` | Strength of the S-curve |
 | `AUTO_EXPOSURE` | `true` | Automatic exposure |
 | `USE_FACES` | `true` | Crop around faces |
-| `METADATA_KEY` | `photoframe` | Asset metadata key holding the counters |
+| `METADATA_KEY` | `photoframe` | Asset metadata key where 0.1.x stored the counters (imported once) |
 | `PUBLIC_URL` | `CLOUDRON_APP_ORIGIN` | Public URL of the app, only used in messages |
 | `LOG_LEVEL` | `INFO` | Log level |
 
@@ -162,9 +160,12 @@ The **Prüfen** button checks that the frame accepts the image.
 4. **Orientation**: a landscape photo on a portrait frame (or the other way round) weighs less
    (`ORIENTATION_MISMATCH_WEIGHT`), as it would be heavily cropped or shown with margins.
 
-The counters live in the `photoframe` asset metadata (`METADATA_KEY`):
-`{"shown": 3, "skipped": 1, "lastShown": "2026-12-06T01:00:12+00:00"}`.
-To reset a photo, delete this key (`DELETE /api/assets/{id}/metadata/photoframe`).
+The counters live in `/app/data/stats.json`, one entry per photo:
+`{"shown": 3, "skipped": 1, "lastShown": "2026-12-06T01:00:12+00:00"}`. They are not in Immich, which only lets
+the owner of a photo write its metadata. Losing this file only restarts the rotation from zero.
+
+Version 0.1.x stored them in the Immich asset metadata (`METADATA_KEY`): they are imported at the first start of
+0.2.0, then never read again (the old metadata can stay, it is harmless).
 
 ## Image processing
 
@@ -188,7 +189,7 @@ another one is prepared instead.
 
 - **A single process**: the buffer and the lock live in memory; do not run several workers or replicas.
 - `/app/data/cache` is only a buffer: it can be emptied, everything is computed again (the frame sends back the
-  ETag of what it shows). `/app/data/cache/pending.json` holds counter updates not yet written to Immich.
+  ETag of what it shows). `/app/data/stats.json` is state (the counters): keep it in the backups.
 - A single press on the frame button also opens its Bluetooth setup mode; without a connection within 30 s, the
   frame downloads, and this counts as a skip. A **double press** (forced download) also counts as a skip.
 - The firmware also reports `X-OpenPaper-Wakeup: button` after a **power loss** (new batteries): this counts as a

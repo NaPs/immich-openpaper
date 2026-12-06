@@ -3,7 +3,7 @@
   "title": "Immich OpenPaper",
   "author": "Antoine Millet",
   "tagline": "One photo a day from Immich on a paperlesspaper E Ink frame",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "file://DESCRIPTION.md",
   "changelog": "file://CHANGELOG",
   "postInstallMessage": "file://POSTINSTALL.md",

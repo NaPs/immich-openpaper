@@ -11,7 +11,8 @@ sleeps until the next change: one wake-up a day, for the longest battery life.
 * **Daily change** at a fixed time (2:00 by default), with tolerance for the frame's clock drift
 * **Rotation**: the least shown photos come first, recent and newly added photos are preferred
 * **Frame button = next photo**: a skipped photo comes back less often
-* **No database**: counters are stored in Immich itself, as asset metadata
+* **Shared albums**: the photos of every album member take part, with a read-only Immich API key
+* **No database**: the counters live in a small JSON file, part of the app backups
 * **Pre-rendered buffer**: tomorrow's photo is ready in advance, the frame gets it in milliseconds
 * **Colour-accurate**: dithering to the measured colours of the panel, ICC-aware (Display P3 photos)
 * **Previews** of what the panel will show, and a status page with the frame's battery and Wi-Fi

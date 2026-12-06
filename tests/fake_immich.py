@@ -15,7 +15,7 @@ ALBUM_ID = "11111111-1111-4111-8111-111111111111"
 
 
 def make_app(photos: list[tuple], permissions: list[str] | None = None) -> FastAPI:
-    """photos: (id, date taken, JPEG[, owner])."""
+    """photos: (id, date taken, JPEG[, owner]). No write endpoint: the app must only read."""
     app = FastAPI()
     meta: dict[str, dict[str, dict]] = {}
     st = app.state
@@ -64,12 +64,6 @@ def make_app(photos: list[tuple], permissions: list[str] | None = None) -> FastA
     def key():
         return {"id": "k", "name": "frame", "permissions": st.permissions}
 
-    @app.get("/api/users/me")
-    def me():
-        if "all" not in st.permissions and "user.read" not in st.permissions:
-            return JSONResponse({"message": "Missing required permission: user.read"}, status_code=403)
-        return {"id": ME, "name": "me"}
-
     @app.get("/api/albums")
     def albums():
         return [{"id": ALBUM_ID, "albumName": "Frame"}]
@@ -93,16 +87,6 @@ def make_app(photos: list[tuple], permissions: list[str] | None = None) -> FastA
         if not find(aid):
             return no_access("asset.read")
         return [{"key": k, "value": v, "updatedAt": "2026-01-01T00:00:00Z"} for k, v in meta.get(aid, {}).items()]
-
-    @app.put("/api/assets/{aid}/metadata")
-    async def put_meta(aid: str, request: Request):
-        p = find(aid)
-        if not p or owner(p) != ME:  # asset.update: owner only
-            return no_access("asset.update")
-        for item in (await request.json())["items"]:
-            assert isinstance(item["value"], dict)
-            meta.setdefault(aid, {})[item["key"]] = item["value"]
-        return get_meta(aid)
 
     @app.get("/api/assets/{aid}/thumbnail")
     def thumb(aid: str, size: str = "thumbnail", edited: str = "false"):

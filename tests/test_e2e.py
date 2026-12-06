@@ -20,6 +20,7 @@ from app.config import Config
 from app.immich import Immich
 from app.render import RenderOptions, decode_bmp4, render
 from app.service import FrameService, parse_etag
+from app.stats import StatsStore
 from tests.fake_immich import PARTNER, make_app, sample_photos
 
 service_module.INLINE_WAIT_SECONDS = 1.5   # faster tests
@@ -85,13 +86,23 @@ def asset_of(reply) -> str:
     return parse_etag(reply.headers["ETag"])[0]
 
 
+def counters(svc, asset_id: str) -> tuple[int, int]:
+    """(shown, skipped), as saved on disk."""
+    shown, skipped, _ = StatsStore(svc.stats.path).get(asset_id)
+    return shown, skipped
+
+
+def assert_read_only(fake):
+    writes = [c for c in fake.state.calls if not c.startswith(("GET ", "POST /api/search/metadata"))]
+    assert not writes, f"the app must not write to Immich: {writes}"
+
+
 # ----------------------------------------------------------------------------- main scenario
 
 async def scenario_main():
     tmp = tempfile.mkdtemp()
     fake = make_app(sample_photos(samples()))
     svc = build(tmp, fake)
-    meta = fake.state.meta
 
     # 1. first contact: no image anywhere; the start-up buffer is awaited
     svc.kick("epd13")
@@ -100,7 +111,7 @@ async def scenario_main():
     etag = r.headers["ETag"]
     first = parse_etag(etag)[0]
     await settle(svc)
-    assert meta[first]["photoframe"]["shown"] == 1
+    assert counters(svc, first) == (1, 0)
     assert svc.next is not None and svc.next.asset_id != first, "the buffer must be ready and different"
     # 9:40 -> next day 2:00 = 58,800 s (+30 s margin)
     assert r.headers["X-OpenPaper-Sleep-Seconds"] == str(16 * 3600 + 20 * 60 + 30)
@@ -145,12 +156,13 @@ async def scenario_main():
     assert r.status == 200 and asset_of(r) != skipped
     etag = r.headers["ETag"]
     await settle(svc)
-    assert meta[skipped]["photoframe"]["skipped"] == 1
+    assert counters(svc, skipped)[1] == 1
     print("5. button: next photo, skip counted on", skipped[-4:])
 
-    # 6. local cache lost: the frame's ETag is the reference
-    shutil.rmtree(tmp)
-    svc = build(tempfile.mkdtemp(), fake)
+    # 6. cache lost (counters kept): the frame's ETag is the reference
+    await svc.close()
+    shutil.rmtree(os.path.join(tmp, "cache"))
+    svc = build(tmp, fake)
     svc.clock = datetime(2026, 12, 7, 18, 0, tzinfo=svc.cfg.timezone)
     r = await svc.handle_frame(frame_headers("timer", etag))
     assert r.status == 304
@@ -168,10 +180,10 @@ async def scenario_main():
         etag = r.headers["ETag"]
         order.append(asset_of(r)[-2:])
         await settle(svc)
-    stats = {k[-2:]: v["photoframe"] for k, v in meta.items()}
-    wear = {k: s["shown"] + s.get("skipped", 0) for k, s in stats.items()}  # SKIP_PENALTY = 1
+    stats = {p[0][-2:]: counters(svc, p[0]) for p in fake.state.photos}
+    wear = {k: shown + skipped for k, (shown, skipped) in stats.items()}  # SKIP_PENALTY = 1
     print("7. order over 21 days:", " ".join(order))
-    print("   counters:", {k: (s["shown"], s.get("skipped", 0)) for k, s in sorted(stats.items())})
+    print("   counters (shown, skipped):", dict(sorted(stats.items())))
     assert max(wear.values()) - min(wear.values()) <= 1, "unbalanced rotation"
     assert all(a != b for a, b in zip(order, order[1:], strict=False)), "the same photo two days in a row"
 
@@ -180,6 +192,8 @@ async def scenario_main():
     print("8. 1200x1600 BMP (13\"), valid colour codes")
     assert set(fake.state.search_shapes) == {"v3"}, fake.state.search_shapes
     print("9. Immich search in the 3.2+ shape (filter/cursor), previews with size=preview&edited=true")
+    assert_read_only(fake)
+    print("10. nothing written to Immich: the counters live in stats.json")
     await svc.close()
 
 
@@ -228,31 +242,66 @@ async def scenario_single_photo():
 
 
 async def scenario_partner_photos():
-    """Photos of another user in the album: left out, and the write queue does not get stuck."""
+    """Shared album: the photos of other users take part in the rotation like the others."""
     photos = sample_photos(samples())
-    # the most recent one belongs to the partner: without a filter it would be picked every day
+    # the most recent one belongs to another user: picked first (new photo rule)
     photos[0] = (*photos[0], PARTNER)
-    without_user_read = ["album.read", "asset.read", "asset.view", "asset.update", "face.read"]
-    for perms, label in ((["all"], "with user.read"), (without_user_read, "without user.read")):
-        fake = make_app(photos, permissions=perms)
-        svc = build(tempfile.mkdtemp(), fake)
-        svc.kick("epd13")
-        r = await svc.handle_frame(frame_headers("reset"))
+    read_only = ["album.read", "asset.read", "asset.view", "face.read"]
+    fake = make_app(photos, permissions=read_only)
+    svc = build(tempfile.mkdtemp(), fake)
+    svc.kick("epd13")
+    r = await svc.handle_frame(frame_headers("reset"))
+    etag = r.headers["ETag"]
+    seen = [asset_of(r)]
+    await settle(svc)
+    for d in range(4):
+        svc.clock = datetime(2026, 12, 7 + d, 2, 1, tzinfo=svc.cfg.timezone)
+        r = await svc.handle_frame(frame_headers("timer", etag))
+        assert r.status == 200
         etag = r.headers["ETag"]
+        seen.append(asset_of(r))
         await settle(svc)
-        seen = [asset_of(r)]
-        for d in range(4):
-            svc.clock = datetime(2026, 12, 7 + d, 2, 1, tzinfo=svc.cfg.timezone)
-            r = await svc.handle_frame(frame_headers("timer", etag))
-            assert r.status == 200
-            etag = r.headers["ETag"]
-            seen.append(asset_of(r))
-            await settle(svc)
-        assert not svc._pending, "write queue stuck"
-        assert seen.count(photos[0][0]) <= 1, seen
-        assert svc.permission_problems == []
-        print(f"R3. photos of another user ({label}): shown at most once, queue not stuck")
-        await svc.close()
+    assert seen[0] == photos[0][0], "the most recent photo, of another user, comes first"
+    assert seen.count(photos[0][0]) == 1 and set(seen) == {p[0] for p in photos}, seen
+    assert counters(svc, photos[0][0]) == (1, 0)
+    assert svc.permission_problems == [] and not svc.status()["warnings"]
+    assert_read_only(fake)
+    print("R3. shared album: photos of another user in the rotation, read-only API key is enough")
+    await svc.close()
+
+
+async def scenario_legacy_import():
+    """Update from 0.1.x: the counters it stored in the Immich metadata are taken over, once."""
+    photos = sample_photos(samples())
+    fake = make_app(photos)
+    old, recent = photos[0][0], photos[1][0]
+    fake.state.meta[old] = {"photoframe": {"shown": 3, "skipped": 1, "lastShown": "2026-11-01T01:00:00+00:00"}}
+    fake.state.meta[recent] = {"photoframe": {"shown": 2, "skipped": 0}, "other": {"x": 1}}
+    tmp = tempfile.mkdtemp()
+    svc = build(tmp, fake)
+    # a frame request before the album is loaded must not prevent the import
+    svc.stats.record(recent, shown=1)
+    svc.stats.save()
+    svc.kick("epd13")
+    await settle(svc)
+    assert counters(svc, old) == (3, 1) and counters(svc, recent) == (3, 0), (counters(svc, old), counters(svc, recent))
+    assert StatsStore(svc.stats.path).legacy_imported
+    await svc.close()
+    fake.state.calls.clear()
+    svc = build(tmp, fake)
+    svc.next = None
+    svc.kick("epd13")
+    await settle(svc)
+    assert not [c for c in fake.state.calls if "/metadata?" in c and c.startswith("GET")], "imported twice"
+    print("R11. update from 0.1: counters imported from the Immich metadata, only once")
+
+    # damaged counters file: kept aside, the app starts again
+    with open(svc.stats.path, "w") as f:
+        f.write("{not json")
+    svc2 = build(tmp, fake)
+    assert svc2.stats.assets == {} and glob.glob(svc.stats.path + ".bad-*")
+    print("R12. damaged stats.json: moved aside, the app keeps working")
+    await svc.close()
 
 
 async def scenario_immich_down():
@@ -405,6 +454,7 @@ async def main():
     await scenario_button_during_buffer()
     await scenario_single_photo()
     await scenario_partner_photos()
+    await scenario_legacy_import()
     await scenario_immich_down()
     await scenario_bad_asset()
     await scenario_http_layer()

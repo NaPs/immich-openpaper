@@ -1,7 +1,6 @@
 """Minimal Immich API client (API key, x-api-key header). Checked against Immich 3.4 and 4.0-rc.
 
-API key permissions: album.read, asset.read, asset.view, asset.update, face.read, and
-user.read (optional: used to leave out photos of other users, whose counters cannot be written).
+API key permissions (read only): album.read, asset.read, asset.view, face.read.
 """
 from __future__ import annotations
 
@@ -17,13 +16,8 @@ from .selector import Candidate
 
 log = logging.getLogger(__name__)
 
-REQUIRED_PERMISSIONS = ("album.read", "asset.read", "asset.view", "asset.update", "face.read")
-OPTIONAL_PERMISSIONS = ("user.read",)
+REQUIRED_PERMISSIONS = ("album.read", "asset.read", "asset.view", "face.read")
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
-
-
-class NotWritable(Exception):
-    """Immich refuses to write to this asset (not its owner, or deleted asset)."""
 
 
 def parse_dt(value: str | None) -> datetime | None:
@@ -34,13 +28,6 @@ def parse_dt(value: str | None) -> datetime | None:
     except ValueError:
         return None
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-
-
-def _int(value) -> int:
-    try:
-        return max(0, int(value))
-    except (TypeError, ValueError):
-        return 0
 
 
 def _dimensions(asset: dict) -> tuple[int | None, int | None]:
@@ -77,16 +64,6 @@ class Immich:
             return list(r.json().get("permissions") or [])
         except Exception as exc:
             log.warning("cannot read the API key permissions: %s", exc)
-            return None
-
-    async def my_user_id(self) -> str | None:
-        """User of the API key (None without the user.read permission)."""
-        try:
-            r = await self.http.get("/users/me")
-            r.raise_for_status()
-            return r.json()["id"]
-        except Exception as exc:
-            log.info("API key user unknown (%s): photos are not filtered by owner", exc)
             return None
 
     # ------------------------------------------------------------------ album
@@ -142,53 +119,37 @@ class Immich:
             page = int(block["nextPage"]) if block.get("nextPage") else None
         return assets
 
-    # ------------------------------------------------------------------ counters
-
-    async def get_stats(self, asset_id: str) -> dict:
-        r = await self.http.get(f"/assets/{asset_id}/metadata")
-        r.raise_for_status()
-        for item in r.json():
-            if item.get("key") == self.metadata_key and isinstance(item.get("value"), dict):
-                return item["value"]
-        return {}
-
-    async def put_stats(self, asset_id: str, value: dict) -> None:
-        r = await self.http.put(f"/assets/{asset_id}/metadata",
-                                json={"items": [{"key": self.metadata_key, "value": value}]})
-        if r.status_code == 400 and "access" in r.text:
-            # "Not found or no asset.update access": photo of another user, or deleted
-            raise NotWritable(r.text[:200])
-        r.raise_for_status()
-
-    async def bump(self, asset_id: str, *, shown: int = 0, skipped: int = 0,
-                   when: datetime | None = None) -> dict:
-        stats = dict(await self.get_stats(asset_id))
-        stats["shown"] = _int(stats.get("shown")) + shown
-        stats["skipped"] = _int(stats.get("skipped")) + skipped
-        if when is not None:
-            stats["lastShown"] = when.astimezone(timezone.utc).isoformat(timespec="seconds")
-        await self.put_stats(asset_id, stats)
-        return stats
+    # ------------------------------------------------------------------ candidates
 
     async def candidates(self, album: str) -> list[Candidate]:
+        """Photos of the album, without their counters (kept locally, see stats.py)."""
         album_id = await self.album_id(album)
-        assets = await self.album_assets(album_id)
-        sem = asyncio.Semaphore(8)
-
-        async def one(a: dict) -> Candidate:
-            async with sem:
-                stats = await self.get_stats(a["id"])
+        out = []
+        for a in await self.album_assets(album_id):
             w, h = _dimensions(a)
             taken = (parse_dt((a.get("exifInfo") or {}).get("dateTimeOriginal"))
                      or parse_dt(a.get("fileCreatedAt"))
                      or datetime.now(timezone.utc))
-            return Candidate(
-                id=a["id"], taken_at=taken, owner_id=a.get("ownerId"),
-                shown=_int(stats.get("shown")), skipped=_int(stats.get("skipped")),
-                last_shown=parse_dt(stats.get("lastShown")), width=w, height=h,
-            )
+            out.append(Candidate(id=a["id"], taken_at=taken, width=w, height=h))
+        return out
 
-        return list(await asyncio.gather(*(one(a) for a in assets)))
+    async def legacy_counters(self, asset_ids: list[str]) -> dict[str, dict]:
+        """Counters stored in the asset metadata by 0.1.x (read once, at the first start of 0.2)."""
+        sem = asyncio.Semaphore(8)
+
+        async def one(asset_id: str) -> tuple[str, dict | None]:
+            async with sem:
+                r = await self.http.get(f"/assets/{asset_id}/metadata")
+            if r.status_code in (400, 404):  # deleted in the meantime
+                return asset_id, None
+            r.raise_for_status()
+            for item in r.json():
+                if item.get("key") == self.metadata_key and isinstance(item.get("value"), dict):
+                    return asset_id, item["value"]
+            return asset_id, None
+
+        found = await asyncio.gather(*(one(i) for i in asset_ids))
+        return {i: v for i, v in found if v}
 
     # ------------------------------------------------------------------ images
 
