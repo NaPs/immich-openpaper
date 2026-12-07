@@ -72,9 +72,7 @@ class Config:
         self.recency_half_life_days = c("RECENCY_HALF_LIFE_DAYS", "60", float)
         # Minimum weight of old photos (0..1) so that they keep a chance
         self.recency_floor = c("RECENCY_FLOOR", "0.05", float)
-        # A skip (button) counts as N extra displays: the photo moves back in the rotation
-        self.skip_penalty = c("SKIP_PENALTY", "1.0", float)
-        # Rotation window: the pick is made among photos whose wear is < minimum + window
+        # Rotation window: the pick is made among photos shown fewer times than minimum + window
         self.rotation_window = c("ROTATION_WINDOW", "1.0", float)
         # Weight of a photo whose orientation does not match the frame
         self.orientation_mismatch_weight = c("ORIENTATION_MISMATCH_WEIGHT", "0.3", float)

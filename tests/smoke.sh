@@ -65,10 +65,9 @@ code=$(curl -s "${H[@]}" -H "X-OpenPaper-Wakeup: timer" -H "If-None-Match: $ETAG
 [[ "$code" == "304" ]] || fail "same day: expected 304, got $code"
 ok "same day: 304"
 
-code=$(curl -s "${H[@]}" -H "X-OpenPaper-Wakeup: button" -H "If-None-Match: $ETAG" -D /tmp/$NAME.h2 -o /dev/null -w '%{http_code}' "$URL/frame.bmp")
-[[ "$code" == "200" ]] || fail "button: expected 200, got $code"
-grep -qi "^etag: $ETAG" /tmp/$NAME.h2 && fail "button: same photo"
-ok "button: next photo"
+code=$(curl -s "${H[@]}" -H "X-OpenPaper-Wakeup: button" -H "If-None-Match: $ETAG" -o /dev/null -w '%{http_code}' "$URL/frame.bmp")
+[[ "$code" == "304" ]] || fail "button: expected 304 (same photo), got $code"
+ok "button: 304, same photo"
 
 sleep 2
 STATUS=$(curl -fsS -u frame:pw "$URL/status")

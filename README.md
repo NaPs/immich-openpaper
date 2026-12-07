@@ -13,7 +13,6 @@ goes back to sleep until the next change. **One wake-up a day**, for the longest
 
 - **Daily change** at a fixed time (`CHANGE_TIME`, 2:00 by default).
 - **Rotation**: the least shown photos come first, new and recent photos are preferred.
-- **Frame button = next photo**: the skipped photo comes back less often.
 - **Shared albums**: the photos of every member of the album take part; the Immich API key is read-only.
 - **No database**: the counters live in a small JSON file, `/app/data/stats.json`, part of the app backups.
 - **Pre-rendered buffer**: tomorrow's photo is ready in advance; the frame gets it in milliseconds.
@@ -31,7 +30,7 @@ Everything relies on what the offline firmware already does (see its README and 
 | A 4-bit BMP of the exact panel size is shown as is, without processing | That is what the server produces (800×480 or 1200×1600) |
 | Sends the received `ETag` back in `If-None-Match`; a `304` avoids any refresh of the panel | The ETag holds the asset id and the period: the frame tells the server what it shows |
 | Response header `X-OpenPaper-Sleep-Seconds` (60 to 86400) | The frame sleeps until the next change: **one wake-up a day** |
-| Request header `X-OpenPaper-Wakeup: button` | Press on the button = next photo (skip) |
+| Request header `X-OpenPaper-Wakeup` | Logged only: a press on the button and a power loss both send `button` |
 | Request header `X-OpenPaper-Display: epd7/epd13` | The server adapts to the panel |
 | Battery, Wi-Fi and version headers | Logged, and shown in `/status` |
 
@@ -124,7 +123,6 @@ The **Prüfen** button checks that the frame accepts the image.
 | `FRESH_DAYS` | `30` | Maximum age of a prioritised new photo |
 | `RECENCY_HALF_LIFE_DAYS` | `60` | Half-life of the recency bonus |
 | `RECENCY_FLOOR` | `0.05` | Minimum weight of old photos |
-| `SKIP_PENALTY` | `1.0` | A skip counts as N displays |
 | `ROTATION_WINDOW` | `1.0` | Rotation tolerance (larger = more randomness) |
 | `ORIENTATION_MISMATCH_WEIGHT` | `0.3` | Weight of a photo whose orientation differs from the frame |
 | `DEFAULT_DISPLAY` | `epd13` | Panel assumed for previews (`epd7` or `epd13`) |
@@ -151,8 +149,8 @@ The **Prüfen** button checks that the frame accepts the image.
 
 ## Selection
 
-1. **Wear** of each photo = displays + `SKIP_PENALTY` × skips. Only the photos whose wear is below the minimum +
-   `ROTATION_WINDOW` are candidates: the whole album goes by before a photo comes back.
+1. **Rotation**: only the photos shown fewer times than the minimum + `ROTATION_WINDOW` are candidates: the
+   whole album goes by before a photo comes back.
 2. **New photos**: among them, a never shown photo taken less than `FRESH_DAYS` days ago wins, the most recent
    first. A photo taken yesterday and added to the album shows up at the next change.
 3. **Recency**: otherwise, a draw weighted by the age of the photo (half-life `RECENCY_HALF_LIFE_DAYS`,
@@ -161,7 +159,7 @@ The **Prüfen** button checks that the frame accepts the image.
    (`ORIENTATION_MISMATCH_WEIGHT`), as it would be heavily cropped or shown with margins.
 
 The counters live in `/app/data/stats.json`, one entry per photo:
-`{"shown": 3, "skipped": 1, "lastShown": "2026-12-06T01:00:12+00:00"}`. They are not in Immich, which only lets
+`{"shown": 3, "lastShown": "2026-12-06T01:00:12+00:00"}`. They are not in Immich, which only lets
 the owner of a photo write its metadata. Losing this file only restarts the rotation from zero.
 
 Version 0.1.x stored them in the Immich asset metadata (`METADATA_KEY`): they are imported at the first start of
@@ -190,10 +188,9 @@ another one is prepared instead.
 - **A single process**: the buffer and the lock live in memory; do not run several workers or replicas.
 - `/app/data/cache` is only a buffer: it can be emptied, everything is computed again (the frame sends back the
   ETag of what it shows). `/app/data/stats.json` is state (the counters): keep it in the backups.
-- A single press on the frame button also opens its Bluetooth setup mode; without a connection within 30 s, the
-  frame downloads, and this counts as a skip. A **double press** (forced download) also counts as a skip.
-- The firmware also reports `X-OpenPaper-Wakeup: button` after a **power loss** (new batteries): this counts as a
-  skip too.
+- **The frame button does not change the photo.** The firmware reports a power loss (new batteries) with the same
+  wake-up reason as a press (`X-OpenPaper-Wakeup: button`), so a "next photo" button would also skip a photo at
+  every battery change. A press only makes the frame download again: it keeps today's photo.
 - `X-OpenPaper-Orientation` (shown in `/status`) tells on which side the frame stands: useful to choose `ROTATE`
   when it hangs in landscape. The firmware auto rotation only fixes 180° flips.
 

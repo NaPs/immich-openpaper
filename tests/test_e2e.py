@@ -86,10 +86,9 @@ def asset_of(reply) -> str:
     return parse_etag(reply.headers["ETag"])[0]
 
 
-def counters(svc, asset_id: str) -> tuple[int, int]:
-    """(shown, skipped), as saved on disk."""
-    shown, skipped, _ = StatsStore(svc.stats.path).get(asset_id)
-    return shown, skipped
+def shown(svc, asset_id: str) -> int:
+    """Times shown, as saved on disk."""
+    return StatsStore(svc.stats.path).get(asset_id)[0]
 
 
 def assert_read_only(fake):
@@ -111,7 +110,7 @@ async def scenario_main():
     etag = r.headers["ETag"]
     first = parse_etag(etag)[0]
     await settle(svc)
-    assert counters(svc, first) == (1, 0)
+    assert shown(svc, first) == 1
     assert svc.next is not None and svc.next.asset_id != first, "the buffer must be ready and different"
     # 9:40 -> next day 2:00 = 58,800 s (+30 s margin)
     assert r.headers["X-OpenPaper-Sleep-Seconds"] == str(16 * 3600 + 20 * 60 + 30)
@@ -150,14 +149,10 @@ async def scenario_main():
     assert r.status == 304
     print("4. 2:05: 304 (no double change)")
 
-    # 5. button: skip
-    skipped = parse_etag(etag)[0]
+    # 5. button (or new batteries: same wake-up reason): the photo does not change
     r = await svc.handle_frame(frame_headers("button", etag))
-    assert r.status == 200 and asset_of(r) != skipped
-    etag = r.headers["ETag"]
-    await settle(svc)
-    assert counters(svc, skipped)[1] == 1
-    print("5. button: next photo, skip counted on", skipped[-4:])
+    assert r.status == 304 and r.headers["ETag"] == etag
+    print("5. button: 304, same photo")
 
     # 6. cache lost (counters kept): the frame's ETag is the reference
     await svc.close()
@@ -180,11 +175,10 @@ async def scenario_main():
         etag = r.headers["ETag"]
         order.append(asset_of(r)[-2:])
         await settle(svc)
-    stats = {p[0][-2:]: counters(svc, p[0]) for p in fake.state.photos}
-    wear = {k: shown + skipped for k, (shown, skipped) in stats.items()}  # SKIP_PENALTY = 1
+    stats = {p[0][-2:]: shown(svc, p[0]) for p in fake.state.photos}
     print("7. order over 21 days:", " ".join(order))
-    print("   counters (shown, skipped):", dict(sorted(stats.items())))
-    assert max(wear.values()) - min(wear.values()) <= 1, "unbalanced rotation"
+    print("   times shown:", dict(sorted(stats.items())))
+    assert max(stats.values()) - min(stats.values()) <= 1, "unbalanced rotation"
     assert all(a != b for a, b in zip(order, order[1:], strict=False)), "the same photo two days in a row"
 
     codes = decode_bmp4(r.body)
@@ -199,25 +193,27 @@ async def scenario_main():
 
 # ----------------------------------------------------------------------------- regressions
 
-async def scenario_button_during_buffer():
-    """Button while the buffer is being prepared: the buffer must never stay equal to the photo on display."""
+async def scenario_button():
+    """Button or new batteries (both reported as "button"): today's photo stays, nothing is counted."""
     fake = make_app(sample_photos(samples()))
     svc = build(tempfile.mkdtemp(), fake)
     svc.kick("epd13")
     r = await svc.handle_frame(frame_headers("reset"))
     etag = r.headers["ETag"]
-    # The skip comes right after the background task restarted (buffer used, not prepared yet)
-    r = await svc.handle_frame(frame_headers("button", etag))
-    etag = r.headers["ETag"]
-    r = await svc.handle_frame(frame_headers("button", etag))  # immediately: no buffer ready
-    assert r.status in (200, 304)
-    etag = r.headers["ETag"]
+    today = asset_of(r)
     await settle(svc)
-    assert svc.next and svc.next.asset_id != svc.current.asset_id, (svc.next, svc.current)
+    for _ in range(3):  # repeated presses
+        r = await svc.handle_frame(frame_headers("button", etag))
+        assert r.status == 304 and r.headers["ETag"] == etag
+    # after a power loss the frame may not send its ETag any more: today's photo is sent again
+    r = await svc.handle_frame(frame_headers("button"))
+    assert r.status == 200 and r.headers["ETag"] == etag
+    assert shown(svc, today) == 1 and sum(StatsStore(svc.stats.path).get(p[0])[0] for p in fake.state.photos) == 1
     svc.clock = datetime(2026, 12, 7, 2, 1, tzinfo=svc.cfg.timezone)
-    r = await svc.handle_frame(frame_headers("timer", etag))
-    assert r.status == 200 and asset_of(r) != parse_etag(etag)[0]
-    print("R1. button while the buffer is prepared: no deadlock, the next day changes as expected")
+    r = await svc.handle_frame(frame_headers("button", etag))  # first wake-up of the day caused by new batteries
+    assert r.status == 200 and asset_of(r) != today
+    print("R1. button / new batteries: same photo (304, or 200 without ETag), nothing counted; "
+          "the daily change still happens")
     await svc.close()
 
 
@@ -262,8 +258,9 @@ async def scenario_partner_photos():
         seen.append(asset_of(r))
         await settle(svc)
     assert seen[0] == photos[0][0], "the most recent photo, of another user, comes first"
-    assert seen.count(photos[0][0]) == 1 and set(seen) == {p[0] for p in photos}, seen
-    assert counters(svc, photos[0][0]) == (1, 0)
+    # the whole album goes by in 4 days (the 5th day is a draw among all the photos again)
+    assert sorted(seen[:4]) == sorted(p[0] for p in photos), seen
+    assert shown(svc, photos[0][0]) == seen.count(photos[0][0])
     assert svc.permission_problems == [] and not svc.status()["warnings"]
     assert_read_only(fake)
     print("R3. shared album: photos of another user in the rotation, read-only API key is enough")
@@ -284,7 +281,8 @@ async def scenario_legacy_import():
     svc.stats.save()
     svc.kick("epd13")
     await settle(svc)
-    assert counters(svc, old) == (3, 1) and counters(svc, recent) == (3, 0), (counters(svc, old), counters(svc, recent))
+    assert shown(svc, old) == 3 and shown(svc, recent) == 3, (shown(svc, old), shown(svc, recent))
+    assert "skipped" not in StatsStore(svc.stats.path).assets[old]
     assert StatsStore(svc.stats.path).legacy_imported
     await svc.close()
     fake.state.calls.clear()
@@ -451,7 +449,7 @@ def scenario_dst():
 
 async def main():
     await scenario_main()
-    await scenario_button_during_buffer()
+    await scenario_button()
     await scenario_single_photo()
     await scenario_partner_photos()
     await scenario_legacy_import()

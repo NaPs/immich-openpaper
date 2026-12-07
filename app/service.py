@@ -6,6 +6,9 @@ id and the start of the photo's period, and the frame sends it back on every
 wake-up in If-None-Match. The files of the cache/ directory are only a disposable
 buffer: if they disappear, everything is computed again.
 
+The frame button does not change the photo: the firmware reports a power loss (new
+batteries) with the same wake-up reason ("button"), so a press cannot be told apart.
+
 Firmware constraint: after 10 s without an answer, or on an HTTP error, it
 replaces the photo with an error message. A frame request therefore never waits
 more than INLINE_WAIT_SECONDS; when no image is ready by then, the answer is 304
@@ -195,7 +198,7 @@ class FrameService:
             if not self.stats.legacy_imported:
                 await self._import_legacy_counters(cands)
             for c in cands:
-                c.shown, c.skipped, c.last_shown = self.stats.get(c.id)
+                c.shown, c.last_shown = self.stats.get(c.id)
             self._candidates = cands
             log.info("album: %d photos", len(cands))
         return self._candidates
@@ -211,12 +214,12 @@ class FrameService:
             log.info("counters of %d photo(s) imported from the Immich metadata %r", len(found),
                      self.cfg.metadata_key)
 
-    def _count(self, asset_id: str, **change) -> None:
-        """Update the counters of a photo: file, and the copy of the album in memory."""
-        self.stats.record(asset_id, **change)
+    def _count_shown(self, asset_id: str, when: datetime) -> None:
+        """Count a display: file, and the copy of the album in memory."""
+        self.stats.record(asset_id, shown=1, when=when)
         for c in self._candidates or []:
             if c.id == asset_id:
-                c.shown, c.skipped, c.last_shown = self.stats.get(asset_id)
+                c.shown, c.last_shown = self.stats.get(asset_id)
         try:
             self.stats.save()
             self.stats_error = None
@@ -227,7 +230,7 @@ class FrameService:
     async def pick(self, display: str, exclude: str | None, fresh: bool) -> Candidate:
         c = self.cfg
         params = SelectionParams(
-            skip_penalty=c.skip_penalty, rotation_window=c.rotation_window,
+            rotation_window=c.rotation_window,
             recency_half_life_days=c.recency_half_life_days, recency_floor=c.recency_floor,
             orientation_mismatch_weight=c.orientation_mismatch_weight, fresh_days=c.fresh_days,
             frame_is_portrait=self.frame_is_portrait(display),
@@ -347,7 +350,7 @@ class FrameService:
     def _not_modified(etag: str, sleep: int) -> Reply:
         return Reply(304, headers={"ETag": etag, "X-OpenPaper-Sleep-Seconds": str(sleep)})
 
-    def _switch(self, ready: Slot, period: int, skip: bool, now: datetime) -> Reply | None:
+    def _switch(self, ready: Slot, period: int, now: datetime) -> Reply | None:
         """The buffer becomes the current photo (synchronous code: atomic for asyncio)."""
         bmp = self._read_bmp("next")
         if bmp is None:  # cache wiped in the meantime
@@ -358,11 +361,8 @@ class FrameService:
         self._save_slot("current", new, bmp)
         self._remove(self._path("next", "json"), self._path("next", "bmp"))
         self.current, self.next = new, None
-        self._count(new.asset_id, shown=1, when=now)
-        if skip and previous and previous.asset_id != new.asset_id:
-            self._count(previous.asset_id, skipped=1)
-        log.info("%s: %s -> %s", "skip" if skip else "new photo",
-                 previous.asset_id if previous else None, new.asset_id)
+        self._count_shown(new.asset_id, now)
+        log.info("new photo: %s -> %s", previous.asset_id if previous else None, new.asset_id)
         self.kick(new.display)
         return self._image_reply(new, bmp, self.sleep_seconds(now))
 
@@ -411,10 +411,9 @@ class FrameService:
                 self.current = Slot(shown_by_frame[0], display, shown_by_frame[1])
                 self._save_slot("current", self.current)  # the cached image is not the right one any more
 
-            skip = wake == "button" and self.current is not None
             due = self.current is None or self.current.period < period
 
-            if not skip and not due:
+            if not due:
                 if shown_by_frame:
                     return self._not_modified(self.current.etag(), self.sleep_seconds(now))
                 reply = await self._resend_current(display, now)
@@ -424,7 +423,7 @@ class FrameService:
 
             ready = self.usable_next(display)
             if ready is not None:
-                reply = self._switch(ready, period, skip, now)
+                reply = self._switch(ready, period, now)
                 if reply is not None:
                     return reply
 
@@ -434,7 +433,7 @@ class FrameService:
             async with self.lock:
                 ready = self.usable_next(display)
                 if ready is not None:
-                    reply = self._switch(ready, period, skip, now)
+                    reply = self._switch(ready, period, now)
                     if reply is not None:
                         return reply
 

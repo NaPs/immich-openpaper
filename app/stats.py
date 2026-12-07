@@ -5,7 +5,7 @@ of other album members (shared album, partner sharing) cannot live in Immich. Th
 all kept here instead, for every photo, in one small JSON file:
 
   {"version": 1, "legacyImported": true,
-   "assets": {"<asset id>": {"shown": 3, "skipped": 1, "lastShown": "<ISO 8601>"}}}
+   "assets": {"<asset id>": {"shown": 3, "lastShown": "<ISO 8601>"}}}
 
 Unlike cache/, this file is state: it is part of the app backups. Losing it is not
 fatal, the rotation simply starts again from zero.
@@ -69,8 +69,8 @@ class StatsStore:
             os.fsync(f.fileno())
         os.replace(tmp, self.path)
 
-    def get(self, asset_id: str) -> tuple[int, int, datetime | None]:
-        """(shown, skipped, last shown)."""
+    def get(self, asset_id: str) -> tuple[int, datetime | None]:
+        """(times shown, last shown)."""
         s = self.assets.get(asset_id) or {}
         last = None
         if s.get("lastShown"):
@@ -80,17 +80,18 @@ class StatsStore:
                     last = last.replace(tzinfo=timezone.utc)
             except (TypeError, ValueError):
                 pass
-        return _count(s.get("shown")), _count(s.get("skipped")), last
+        return _count(s.get("shown")), last
 
-    def record(self, asset_id: str, *, shown: int = 0, skipped: int = 0, when: datetime | None = None) -> None:
+    def record(self, asset_id: str, *, shown: int = 0, when: datetime | None = None) -> None:
         s = self.assets.setdefault(asset_id, {})
         s["shown"] = _count(s.get("shown")) + shown
-        s["skipped"] = _count(s.get("skipped")) + skipped
         if when is not None:
             s["lastShown"] = when.astimezone(timezone.utc).isoformat(timespec="seconds")
 
     def merge_imported(self, asset_id: str, value: dict) -> None:
-        """Add the counters read from the Immich metadata of 0.1.x (to those recorded since the update)."""
+        """Add the counters read from the Immich metadata of 0.1.x (to those recorded since the update).
+
+        Their "skipped" counter is dropped: the frame button no longer skips (see service.py)."""
         when = None
         if isinstance(value.get("lastShown"), str):
             try:
@@ -99,7 +100,7 @@ class StatsStore:
                 pass
         if when is not None and when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
-        _, _, last = self.get(asset_id)
+        _, last = self.get(asset_id)
         if last is not None and when is not None and last > when:
             when = None  # keep the more recent date already recorded
-        self.record(asset_id, shown=_count(value.get("shown")), skipped=_count(value.get("skipped")), when=when)
+        self.record(asset_id, shown=_count(value.get("shown")), when=when)

@@ -1,10 +1,9 @@
 """Choice of the next photo.
 
 How it works:
-  1. Rotation: each photo has a wear score = times shown + SKIP_PENALTY x times skipped.
-     The pick is made among the least worn photos only (score < minimum + ROTATION_WINDOW).
-     A photo just added to the album (score 0) therefore jumps the queue,
-     and a photo that is often skipped comes back less often.
+  1. Rotation: the pick is made among the least shown photos only
+     (times shown < minimum + ROTATION_WINDOW). A photo just added to the album
+     (never shown) therefore jumps the queue.
   2. New photos: if that group holds never shown photos taken less than FRESH_DAYS days ago,
      the most recent one wins. A photo taken yesterday and added to the album shows up at
      the next change.
@@ -26,18 +25,13 @@ class Candidate:
     id: str
     taken_at: datetime
     shown: int = 0
-    skipped: int = 0
     last_shown: datetime | None = None
     width: int | None = None
     height: int | None = None
 
-    def wear(self, skip_penalty: float) -> float:
-        return self.shown + skip_penalty * self.skipped
-
 
 @dataclass
 class SelectionParams:
-    skip_penalty: float = 1.0
     rotation_window: float = 1.0
     recency_half_life_days: float = 60.0
     recency_floor: float = 0.05
@@ -62,9 +56,9 @@ def choose(candidates: list[Candidate], now: datetime, p: SelectionParams,
     pool = [c for c in candidates if c.id not in exclude] or list(candidates)
     if not pool:
         return None
-    floor = min(c.wear(p.skip_penalty) for c in pool)
-    pool = [c for c in pool if c.wear(p.skip_penalty) < floor + p.rotation_window]
-    fresh = [c for c in pool if c.shown == 0 and c.skipped == 0
+    floor = min(c.shown for c in pool)
+    pool = [c for c in pool if c.shown < floor + p.rotation_window]
+    fresh = [c for c in pool if c.shown == 0
              and (now - c.taken_at).total_seconds() <= p.fresh_days * 86400]
     if fresh:
         return max(fresh, key=lambda c: c.taken_at)
