@@ -46,6 +46,52 @@
             "creationDate": "Sun, 06 Dec 2026 11:44:51 GMT",
             "ts": "Sun, 06 Dec 2026 11:44:51 GMT",
             "publishState": "published"
+        },
+        "0.2.0": {
+            "manifest": {
+                "id": "org.inaps.immichopenpaper",
+                "title": "Immich OpenPaper",
+                "author": "Antoine Millet",
+                "tagline": "One photo a day from Immich on a paperlesspaper E Ink frame",
+                "version": "0.2.0",
+                "description": "Immich OpenPaper serves **one photo a day** from an [Immich](https://immich.app) album to a\n[paperlesspaper](https://paperlesspaper.de) OpenPaper E Ink frame running the\n[offline firmware](https://github.com/paperlesspaper/paperlesspaper-firmware-offline).\n\nThe photo is resized, cropped around the faces found by Immich, tone mapped and dithered on the\nserver, to the exact format of the Spectra 6 panel. The frame only downloads and shows it, then\nsleeps until the next change: one wake-up a day, for the longest battery life.\n\n### Features\n\n* **Daily change** at a fixed time (2:00 by default), with tolerance for the frame's clock drift\n* **Rotation**: the least shown photos come first, recent and newly added photos are preferred\n* **Shared albums**: the photos of every album member take part, with a read-only Immich API key\n* **No database**: the counters live in a small JSON file, part of the app backups\n* **Pre-rendered buffer**: tomorrow's photo is ready in advance, the frame gets it in milliseconds\n* **Colour-accurate**: dithering to the measured colours of the panel, ICC-aware (Display P3 photos)\n* **Previews** of what the panel will show, and a status page with the frame's battery and Wi-Fi\n\nWorks with the 7.3\" (800×480) and 13.3\" (1200×1600) frames. Not affiliated with Immich or paperlesspaper.\n",
+                "changelog": "* Shared albums: the photos of every album member now take part in the rotation\n* The counters live in /app/data/stats.json instead of the Immich asset metadata (imported at the first start)\n* The Immich API key only needs read permissions: album.read, asset.read, asset.view, face.read\n* The frame button no longer skips to the next photo: the firmware reports new batteries the same way\n* SKIP_PENALTY is removed\n",
+                "postInstallMessage": "This app has no web interface: it serves one image a day to a paperlesspaper OpenPaper frame\nrunning the offline firmware.\n\n1. Create an Immich API key (*Account Settings → API Keys*) with an account that can see the album\n   (its owner or a member), with the read-only permissions `album.read`, `asset.read`, `asset.view` and `face.read`.\n2. Open the **File manager** of this app, edit `/app/data/env` (set `IMMICH_URL`, `IMMICH_API_KEY`,\n   `IMMICH_ALBUM` and `TIMEZONE`), then **restart** the app.\n3. In the frame settings (offline firmware Web UI, *Gerät* tab), set:\n   * Download URL: `$CLOUDRON-APP-ORIGIN/frame.bmp`\n   * HTTP Auth user and password: `FRAME_USER` and `FRAME_PASSWORD` from `/app/data/env`\n     (a password was generated at installation)\n4. Check `$CLOUDRON-APP-ORIGIN/status` and `$CLOUDRON-APP-ORIGIN/preview/next.png` with the same login.\n",
+                "checklist": {
+                    "configure-immich": {
+                        "message": "Edit `/app/data/env` (File manager or Web terminal): set `IMMICH_URL`, `IMMICH_API_KEY`, `IMMICH_ALBUM` and `TIMEZONE`, then restart the app."
+                    },
+                    "configure-frame": {
+                        "message": "In the offline firmware Web UI of the frame, set the download URL to this app's `/frame.bmp` and the HTTP login to `FRAME_USER` / `FRAME_PASSWORD` from `/app/data/env`."
+                    }
+                },
+                "website": "https://github.com/NaPs/immich-openpaper",
+                "packageUrl": "https://github.com/NaPs/immich-openpaper",
+                "documentationUrl": "https://github.com/NaPs/immich-openpaper#readme",
+                "packagerName": "Antoine Millet",
+                "packagerUrl": "https://github.com/NaPs",
+                "contactEmail": "antoine@inaps.org",
+                "icon": "file://logo.png",
+                "iconUrl": "https://raw.githubusercontent.com/NaPs/immich-openpaper/main/logo.png",
+                "mediaLinks": [
+                    "https://raw.githubusercontent.com/NaPs/immich-openpaper/main/docs/screenshot.png"
+                ],
+                "tags": [
+                    "gallery"
+                ],
+                "healthCheckPath": "/healthz",
+                "httpPort": 8000,
+                "memoryLimit": 536870912,
+                "addons": {
+                    "localstorage": {}
+                },
+                "manifestVersion": 2,
+                "minBoxVersion": "10.0.0",
+                "dockerImage": "ghcr.io/naps/immich-openpaper:0.2.0"
+            },
+            "creationDate": "Mon, 07 Dec 2026 21:39:57 GMT",
+            "ts": "Mon, 07 Dec 2026 21:39:57 GMT",
+            "publishState": "published"
         }
     }
 }
