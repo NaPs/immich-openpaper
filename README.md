@@ -13,6 +13,7 @@ goes back to sleep until the next change. **One wake-up a day**, for the longest
 
 - **Daily change** at a fixed time (`CHANGE_TIME`, 2:00 by default).
 - **Rotation**: the least shown photos come first, new and recent photos are preferred.
+- **Frame button = next photo**: handy to try the rendering on the panel without waiting for the next day.
 - **Shared albums**: the photos of every member of the album take part; the Immich API key is read-only.
 - **No database**: the counters live in a small JSON file, `/app/data/stats.json`, part of the app backups.
 - **Pre-rendered buffer**: tomorrow's photo is ready in advance; the frame gets it in milliseconds.
@@ -30,7 +31,7 @@ Everything relies on what the offline firmware already does (see its README and 
 | A 4-bit BMP of the exact panel size is shown as is, without processing | That is what the server produces (800×480 or 1200×1600) |
 | Sends the received `ETag` back in `If-None-Match`; a `304` avoids any refresh of the panel | The ETag holds the asset id and the period: the frame tells the server what it shows |
 | Response header `X-OpenPaper-Sleep-Seconds` (60 to 86400) | The frame sleeps until the next change: **one wake-up a day** |
-| Request header `X-OpenPaper-Wakeup` | Logged only: a press on the button and a power loss both send `button` |
+| Request header `X-OpenPaper-Wakeup: button` | Press on the button = next photo (a power loss sends `button` too) |
 | Request header `X-OpenPaper-Display: epd7/epd13` | The server adapts to the panel |
 | Battery, Wi-Fi and version headers | Logged, and shown in `/status` |
 
@@ -188,9 +189,13 @@ another one is prepared instead.
 - **A single process**: the buffer and the lock live in memory; do not run several workers or replicas.
 - `/app/data/cache` is only a buffer: it can be emptied, everything is computed again (the frame sends back the
   ETag of what it shows). `/app/data/stats.json` is state (the counters): keep it in the backups.
-- **The frame button does not change the photo.** The firmware reports a power loss (new batteries) with the same
-  wake-up reason as a press (`X-OpenPaper-Wakeup: button`), so a "next photo" button would also skip a photo at
-  every battery change. A press only makes the frame download again: it keeps today's photo.
+- **The frame button shows the next photo**, for the rest of the day; the daily change still happens at
+  `CHANGE_TIME`. The new photo counts as shown, the one left is not penalised. If no photo is ready within a few
+  seconds (Immich unavailable, presses too close together), the frame keeps its photo: press again a bit later.
+- A single press also opens the Bluetooth setup mode of the frame; without a connection within 30 s, the frame
+  downloads. A **double press** forces the download.
+- The firmware reports a **power loss** (new batteries) with the same wake-up reason as a press
+  (`X-OpenPaper-Wakeup: button`): new batteries change the photo too.
 - `X-OpenPaper-Orientation` (shown in `/status`) tells on which side the frame stands: useful to choose `ROTATE`
   when it hangs in landscape. The firmware auto rotation only fixes 180° flips.
 

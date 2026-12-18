@@ -6,8 +6,9 @@ id and the start of the photo's period, and the frame sends it back on every
 wake-up in If-None-Match. The files of the cache/ directory are only a disposable
 buffer: if they disappear, everything is computed again.
 
-The frame button does not change the photo: the firmware reports a power loss (new
-batteries) with the same wake-up reason ("button"), so a press cannot be told apart.
+The frame button shows the next photo (handy to try the rendering on the panel). The
+firmware reports a power loss with the same wake-up reason ("button"), so new batteries
+change the photo too. The new photo counts as shown; the one left is not penalised.
 
 Firmware constraint: after 10 s without an answer, or on an HTTP error, it
 replaces the photo with an error message. A frame request therefore never waits
@@ -350,7 +351,7 @@ class FrameService:
     def _not_modified(etag: str, sleep: int) -> Reply:
         return Reply(304, headers={"ETag": etag, "X-OpenPaper-Sleep-Seconds": str(sleep)})
 
-    def _switch(self, ready: Slot, period: int, now: datetime) -> Reply | None:
+    def _switch(self, ready: Slot, period: int, now: datetime, button: bool = False) -> Reply | None:
         """The buffer becomes the current photo (synchronous code: atomic for asyncio)."""
         bmp = self._read_bmp("next")
         if bmp is None:  # cache wiped in the meantime
@@ -362,7 +363,8 @@ class FrameService:
         self._remove(self._path("next", "json"), self._path("next", "bmp"))
         self.current, self.next = new, None
         self._count_shown(new.asset_id, now)
-        log.info("new photo: %s -> %s", previous.asset_id if previous else None, new.asset_id)
+        log.info("%s: %s -> %s", "button" if button else "new photo",
+                 previous.asset_id if previous else None, new.asset_id)
         self.kick(new.display)
         return self._image_reply(new, bmp, self.sleep_seconds(now))
 
@@ -411,9 +413,11 @@ class FrameService:
                 self.current = Slot(shown_by_frame[0], display, shown_by_frame[1])
                 self._save_slot("current", self.current)  # the cached image is not the right one any more
 
+            # Button: next photo, unless the album holds no other one
+            skip = wake == "button" and self.current is not None and self._has_alternative()
             due = self.current is None or self.current.period < period
 
-            if not due:
+            if not skip and not due:
                 if shown_by_frame:
                     return self._not_modified(self.current.etag(), self.sleep_seconds(now))
                 reply = await self._resend_current(display, now)
@@ -423,7 +427,7 @@ class FrameService:
 
             ready = self.usable_next(display)
             if ready is not None:
-                reply = self._switch(ready, period, now)
+                reply = self._switch(ready, period, now, skip and not due)
                 if reply is not None:
                     return reply
 
@@ -433,7 +437,7 @@ class FrameService:
             async with self.lock:
                 ready = self.usable_next(display)
                 if ready is not None:
-                    reply = self._switch(ready, period, now)
+                    reply = self._switch(ready, period, now, skip and not due)
                     if reply is not None:
                         return reply
 

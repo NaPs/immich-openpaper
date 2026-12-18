@@ -91,7 +91,7 @@ class StatsStore:
     def merge_imported(self, asset_id: str, value: dict) -> None:
         """Add the counters read from the Immich metadata of 0.1.x (to those recorded since the update).
 
-        Their "skipped" counter is dropped: the frame button no longer skips (see service.py)."""
+        Their "skipped" counter is dropped: a skip is not penalised any more (see service.py)."""
         when = None
         if isinstance(value.get("lastShown"), str):
             try:

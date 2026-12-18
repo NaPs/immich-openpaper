@@ -149,10 +149,14 @@ async def scenario_main():
     assert r.status == 304
     print("4. 2:05: 304 (no double change)")
 
-    # 5. button (or new batteries: same wake-up reason): the photo does not change
+    # 5. button (or new batteries: same wake-up reason): next photo, counted as shown, no penalty
+    before = parse_etag(etag)[0]
     r = await svc.handle_frame(frame_headers("button", etag))
-    assert r.status == 304 and r.headers["ETag"] == etag
-    print("5. button: 304, same photo")
+    assert r.status == 200 and asset_of(r) != before
+    assert shown(svc, asset_of(r)) == 1 and shown(svc, before) == 1
+    etag = r.headers["ETag"]
+    await settle(svc)
+    print("5. button: next photo", asset_of(r)[-4:])
 
     # 6. cache lost (counters kept): the frame's ETag is the reference
     await svc.close()
@@ -194,26 +198,45 @@ async def scenario_main():
 # ----------------------------------------------------------------------------- regressions
 
 async def scenario_button():
-    """Button or new batteries (both reported as "button"): today's photo stays, nothing is counted."""
+    """Button (or new batteries, same wake-up reason): a new photo at every press, counted as shown."""
     fake = make_app(sample_photos(samples()))
     svc = build(tempfile.mkdtemp(), fake)
     svc.kick("epd13")
     r = await svc.handle_frame(frame_headers("reset"))
     etag = r.headers["ETag"]
-    today = asset_of(r)
+    seen = [asset_of(r)]
     await settle(svc)
-    for _ in range(3):  # repeated presses
+    for _ in range(3):  # presses, each once the buffer is ready
         r = await svc.handle_frame(frame_headers("button", etag))
-        assert r.status == 304 and r.headers["ETag"] == etag
-    # after a power loss the frame may not send its ETag any more: today's photo is sent again
+        assert r.status == 200 and asset_of(r) != parse_etag(etag)[0], r.status
+        assert parse_etag(r.headers["ETag"])[1] == parse_etag(etag)[1], "a press must not move the daily change"
+        assert r.headers["X-OpenPaper-Sleep-Seconds"] == str(16 * 3600 + 20 * 60 + 30)
+        etag = r.headers["ETag"]
+        seen.append(asset_of(r))
+        await settle(svc)
+    assert sorted(seen) == sorted(p[0] for p in fake.state.photos), f"no back and forth between photos: {seen}"
+    assert all(shown(svc, a) == 1 for a in seen)
+
+    # two presses in a row, the second before the buffer is ready: a photo, never an error
+    r = await svc.handle_frame(frame_headers("button", etag))
+    etag = r.headers["ETag"]
+    r = await svc.handle_frame(frame_headers("button", etag))
+    assert r.status in (200, 304), r.status
+    etag = r.headers["ETag"]
+    await settle(svc)
+    assert svc.next and svc.next.asset_id != svc.current.asset_id, (svc.next, svc.current)
+
+    # after a power loss the frame may not send its ETag any more: a new photo as well
     r = await svc.handle_frame(frame_headers("button"))
-    assert r.status == 200 and r.headers["ETag"] == etag
-    assert shown(svc, today) == 1 and sum(StatsStore(svc.stats.path).get(p[0])[0] for p in fake.state.photos) == 1
+    assert r.status == 200 and asset_of(r) != parse_etag(etag)[0]
+    etag = r.headers["ETag"]
+    await settle(svc)
+
     svc.clock = datetime(2026, 12, 7, 2, 1, tzinfo=svc.cfg.timezone)
-    r = await svc.handle_frame(frame_headers("button", etag))  # first wake-up of the day caused by new batteries
-    assert r.status == 200 and asset_of(r) != today
-    print("R1. button / new batteries: same photo (304, or 200 without ETag), nothing counted; "
-          "the daily change still happens")
+    r = await svc.handle_frame(frame_headers("timer", etag))
+    assert r.status == 200 and asset_of(r) != parse_etag(etag)[0]
+    print("R1. button / new batteries: next photo at every press, counted as shown; "
+          "presses in a row never give an error; the daily change still happens")
     await svc.close()
 
 
@@ -226,6 +249,8 @@ async def scenario_single_photo():
     assert r.status == 200
     etag = r.headers["ETag"]
     await settle(svc)
+    r = await svc.handle_frame(frame_headers("button", etag))
+    assert r.status == 304 and r.headers["ETag"] == etag, "single photo: the button keeps it"
     for d in range(2):
         svc.clock = datetime(2026, 12, 7 + d, 2, 1, tzinfo=svc.cfg.timezone)
         r = await svc.handle_frame(frame_headers("timer", etag))
@@ -233,7 +258,7 @@ async def scenario_single_photo():
         assert int(r.headers["X-OpenPaper-Sleep-Seconds"]) > 80000
         etag = r.headers["ETag"]
         await settle(svc)
-    print("R2. single-photo album: one change a day, no 304 loop")
+    print("R2. single-photo album: one change a day, no 304 loop; the button keeps the photo")
     await svc.close()
 
 
