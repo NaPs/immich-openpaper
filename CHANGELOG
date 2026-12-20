@@ -3,6 +3,7 @@
 * Brighter, more natural photos: the processing is now the one of the image tool of the offline firmware (automatic exposure and saturation, S-curve, range compression, dithering in sRGB instead of linear light)
 * SATURATION, CONTRAST and AUTO_EXPOSURE are removed (the processing picks its settings for each photo)
 * A render takes about half the memory and time of 0.3.0
+* The photo prepared in advance is rendered again after an update of the processing, or a change of PALETTE, ROTATE, MAX_CROP or USE_FACES
 
 [0.3.0]
 * The frame button shows the next photo again, to try the rendering on the panel; new batteries change the photo too (the firmware reports them the same way)

@@ -19,6 +19,10 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image, ImageCms, ImageOps
 
+# Version of the processing: bump it when the output changes, so that the images prepared by
+# the previous version are rendered again (see FrameService.render_key)
+RENDER_VERSION = 2
+
 # Image size expected by the firmware, per panel type (X-OpenPaper-Display request header)
 DISPLAY_SIZES = {
     "epd7": (800, 480),

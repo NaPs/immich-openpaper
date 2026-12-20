@@ -18,6 +18,7 @@ more than INLINE_WAIT_SECONDS; when no image is ready by then, the answer is 304
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -29,7 +30,7 @@ import httpx
 
 from .config import Config
 from .immich import REQUIRED_PERMISSIONS, Immich
-from .render import DISPLAY_SIZES, RenderOptions, render
+from .render import DISPLAY_SIZES, RENDER_VERSION, RenderOptions, render
 from .selector import Candidate, SelectionParams, choose
 from .stats import StatsStore
 
@@ -45,6 +46,7 @@ class Slot:
     asset_id: str
     display: str
     period: int = 0  # start (timestamp) of the photo's display period
+    render_key: str = ""  # how its cached image was rendered (FrameService.render_key)
 
     def etag(self) -> str:
         return f'"{self.asset_id}@{self.period}"'
@@ -176,6 +178,11 @@ class FrameService:
         c = self.cfg
         return RenderOptions(display=display, rotate=c.rotate, max_crop=c.max_crop, palette=c.palette)
 
+    def render_key(self, display: str) -> str:
+        """Fingerprint of the rendering for this panel: processing version and settings."""
+        settings = {"version": RENDER_VERSION, "faces": self.cfg.use_faces, **asdict(self.render_options(display))}
+        return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:12]
+
     def frame_is_portrait(self, display: str) -> bool:
         w, h = DISPLAY_SIZES[display]
         if self.cfg.rotate in (90, 270):
@@ -252,9 +259,10 @@ class FrameService:
     # ------------------------------------------------------------------ background task
 
     def usable_next(self, display: str) -> Slot | None:
-        """The buffer, if it is ready for this panel and differs from the photo on display."""
+        """The buffer, if it is ready for this panel, rendered with the current settings and version,
+        and differs from the photo on display."""
         n = self.next
-        if n is None or n.display != display:
+        if n is None or n.display != display or n.render_key != self.render_key(display):
             return None
         if self.current and n.asset_id == self.current.asset_id and self._has_alternative():
             return None
@@ -321,7 +329,7 @@ class FrameService:
                             chosen.id, type(exc).__name__, exc)
         else:
             raise RuntimeError("three unusable photos in a row")
-        self.next = Slot(chosen.id, display)
+        self.next = Slot(chosen.id, display, render_key=self.render_key(display))
         self._save_slot("next", self.next, bmp)
         log.info("buffer ready: %s (%s)", chosen.id, display)
 
@@ -357,7 +365,7 @@ class FrameService:
             self.next = None
             return None
         previous = self.current
-        new = Slot(ready.asset_id, ready.display, period)
+        new = Slot(ready.asset_id, ready.display, period, ready.render_key)
         self._save_slot("current", new, bmp)
         self._remove(self._path("next", "json"), self._path("next", "bmp"))
         self.current, self.next = new, None
@@ -372,12 +380,13 @@ class FrameService:
 
         None if it is not available in time (render too slow, photo deleted…)."""
         slot = self.current
-        bmp = self._read_bmp("current") if slot.display == display else None
+        key = self.render_key(display)
+        bmp = self._read_bmp("current") if (slot.display, slot.render_key) == (display, key) else None
         if bmp is None:
             async def job() -> bytes:
                 data = await self.render_asset(slot.asset_id, display)
                 if self.current is slot:
-                    slot.display = display
+                    slot.display, slot.render_key = display, key
                     self._save_slot("current", slot, data)
                 return data
             task = asyncio.ensure_future(job())

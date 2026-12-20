@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import glob
 import io
+import json
 import os
 import shutil
 import tempfile
@@ -27,7 +28,7 @@ service_module.INLINE_WAIT_SECONDS = 1.5   # faster tests
 service_module.RETRY_SECONDS = 2
 
 ENV_KEYS = ("IMMICH_URL", "IMMICH_API_KEY", "IMMICH_ALBUM", "FRAME_USER", "FRAME_PASSWORD",
-            "CHANGE_TIME", "TIMEZONE", "DATA_DIR", "DEFAULT_DISPLAY")
+            "CHANGE_TIME", "TIMEZONE", "DATA_DIR", "DEFAULT_DISPLAY", "PALETTE")
 
 
 def samples(n: int = 4) -> list[str]:
@@ -413,6 +414,46 @@ async def scenario_http_layer():
     print("R7. HTTP: Basic auth, 200 BMP, 304 without a body, /status, /preview")
 
 
+async def scenario_render_change():
+    """A buffer rendered with other settings, or by an older version, is rendered again."""
+    tmp = tempfile.mkdtemp()
+    fake = make_app(sample_photos(samples()))
+    svc = build(tmp, fake)
+    svc.kick("epd13")
+    r = await svc.handle_frame(frame_headers("reset"))
+    etag = r.headers["ETag"]
+    await settle(svc)
+    assert svc.next.render_key == svc.render_key("epd13") and svc.usable_next("epd13")
+    with open(os.path.join(tmp, "cache", "next.bmp"), "rb") as f:
+        old_bmp = f.read()
+    await svc.close()
+
+    # Restart with another palette: the buffer on disk is not served, a new one is rendered
+    svc = build(tmp, fake, PALETTE="custom")
+    assert svc.next is not None and svc.usable_next("epd13") is None, "buffer rendered with other settings"
+    svc.clock = datetime(2026, 12, 7, 2, 1, tzinfo=svc.cfg.timezone)
+    r = await svc.handle_frame(frame_headers("timer", etag))
+    assert r.status == 200 and r.body != old_bmp
+    assert svc.current.render_key == svc.render_key("epd13")
+    etag = r.headers["ETag"]
+    await settle(svc)
+    await svc.close()
+
+    # Buffer of 0.3.0 (no render key): rendered by an older processing, not served either
+    with open(os.path.join(tmp, "cache", "next.json")) as f:
+        slot = json.load(f)
+    del slot["render_key"]
+    with open(os.path.join(tmp, "cache", "next.json"), "w") as f:
+        json.dump(slot, f)
+    svc = build(tmp, fake, PALETTE="custom")
+    assert svc.next.render_key == "" and svc.usable_next("epd13") is None
+    svc.clock = datetime(2026, 12, 8, 2, 1, tzinfo=svc.cfg.timezone)
+    r = await svc.handle_frame(frame_headers("timer", etag))
+    assert r.status == 200 and svc.current.render_key == svc.render_key("epd13")
+    print("R13. render settings or version changed: the prepared photo is rendered again")
+    await svc.close()
+
+
 def scenario_config():
     tmp = tempfile.mkdtemp()
     with open(os.path.join(tmp, "env"), "w", newline="") as f:
@@ -541,6 +582,7 @@ async def main():
     await scenario_immich_down()
     await scenario_bad_asset()
     await scenario_http_layer()
+    await scenario_render_change()
     scenario_config()
     scenario_icc()
     scenario_dst()
