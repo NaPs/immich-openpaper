@@ -4,6 +4,7 @@
 * SATURATION, CONTRAST and AUTO_EXPOSURE are removed (the processing picks its settings for each photo)
 * A render takes about half the memory and time of 0.3.0
 * The photo prepared in advance is rendered again after an update of the processing, or a change of PALETTE, ROTATE, MAX_CROP or USE_FACES
+* After a picture sent over Bluetooth with the firmware web UI, or an error message, the frame draws the photos of the app again: firmware 0.1.41 took them for "not modified" without a Last-Modified header
 
 [0.3.0]
 * The frame button shows the next photo again, to try the rendering on the panel; new batteries change the photo too (the firmware reports them the same way)

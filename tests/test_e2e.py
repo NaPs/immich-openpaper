@@ -108,6 +108,9 @@ async def scenario_main():
     svc.kick("epd13")
     r = await svc.handle_frame(frame_headers("reset"))
     assert r.status == 200 and len(r.body) == 960118, r.status
+    # Firmware 0.1.41: with its stored validator empty (picture sent over Bluetooth, error message),
+    # a 200 without Last-Modified is taken for "not modified" and never drawn
+    assert r.headers.get("Last-Modified", "").endswith(" GMT"), r.headers
     etag = r.headers["ETag"]
     first = parse_etag(etag)[0]
     await settle(svc)

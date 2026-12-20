@@ -25,6 +25,7 @@ import os
 import random
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import formatdate
 
 import httpx
 
@@ -350,6 +351,11 @@ class FrameService:
         return Reply(200, bmp, {
             "Content-Type": "image/bmp",
             "ETag": slot.etag(),
+            # Not a validator here (the ETag is), but the firmware needs it: when its stored
+            # validator is empty (after a picture sent over Bluetooth, or an error message), it
+            # compares it with this header, takes a missing one for "not modified" and the new
+            # photo is never drawn (seen with 0.1.41).
+            "Last-Modified": formatdate(slot.period, usegmt=True),
             "Cache-Control": "no-cache",
             "X-OpenPaper-Sleep-Seconds": str(sleep),
         })
