@@ -459,6 +459,26 @@ def scenario_icc():
     print(f"R9. ICC profile: P3 (200,40,40) -> sRGB ({r1},{g1},{b1}); embedded sRGB unchanged; bad profile ignored")
 
 
+def scenario_mono():
+    """Only real black and white photos are dithered to black and white only."""
+    # Indoor photo: white walls and grey sheets, a little colour (mean chroma ~0.045)
+    y, x = np.mgrid[0:480, 0:800]
+    rgb = np.repeat((90 + (x + y) * 140 // 1280)[..., None], 3, axis=2).astype(np.uint8)
+    rgb[200:296, 300:500] = (40, 80, 200)     # 5 % blue
+    rgb[100:155, 100:240] = (230, 140, 40)    # 2 % orange
+    chroma = float((rgb.max(axis=2) - rgb.min(axis=2)).mean()) / 255
+    assert 0.04 < chroma < 0.05, chroma
+    colour, grey = io.BytesIO(), io.BytesIO()
+    Image.fromarray(rgb).save(colour, "PNG")
+    Image.fromarray(rgb).convert("L").convert("RGB").save(grey, "JPEG", quality=90)
+    codes = set(np.unique(decode_bmp4(render(colour.getvalue(), RenderOptions(display="epd7")))).tolist())
+    assert codes - {0, 6}, f"colour photo rendered in black and white: {codes}"
+    codes = set(np.unique(decode_bmp4(render(grey.getvalue(), RenderOptions(display="epd7")))).tolist())
+    assert codes == {0, 6}, f"black and white photo got colours: {codes}"
+    print(f"R11. black and white: a photo with little colour (chroma {chroma:.3f}) stays in colour, "
+          "a grey JPEG uses black and white only")
+
+
 def scenario_dst():
     """DST changes: the requested sleep is the real duration until the next change."""
     for change, now, expected_h in (
@@ -484,6 +504,7 @@ async def main():
     scenario_config()
     scenario_icc()
     scenario_dst()
+    scenario_mono()
     print("OK")
 
 

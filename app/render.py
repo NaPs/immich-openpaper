@@ -72,9 +72,11 @@ class RenderOptions:
     contrast: float = 0.15
     auto_exposure: bool = True
     linear_dither: bool = True
-    # Nearly monochrome photo (mean chroma below the threshold): dither to black and white only,
+    # Black and white photo (mean chroma below the threshold): dither to black and white only,
     # otherwise green and blue end up used as "dark greys" and tint the picture.
-    mono_threshold: float = 0.06
+    # Real black and white photos are close to 0; indoor colour photos (white walls, a little
+    # colour) go down to 0.04, so the threshold must stay well below that.
+    mono_threshold: float = 0.02
 
 
 @dataclass
