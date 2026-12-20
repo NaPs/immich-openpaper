@@ -123,8 +123,9 @@ def _fit(img: Image.Image, size: tuple[int, int], max_crop: float, faces: list[F
     lost = 1.0 - (W * H) / (w * h * cover * cover)
 
     if lost <= max_crop:
-        # Crop: a window of the panel's aspect ratio, centred on the faces if there are any
-        cw, ch = W / cover, H / cover
+        # Crop: a window of the panel's aspect ratio, centred on the faces if there are any.
+        # Rounding can make it larger than the photo by a hair: Pillow rejects a box past the photo.
+        cw, ch = min(W / cover, w), min(H / cover, h)
         if faces:
             fx = (min(f.x1 for f in faces) + max(f.x2 for f in faces)) / 2 * w
             fy = (min(f.y1 for f in faces) + max(f.y2 for f in faces)) / 2 * h
@@ -132,8 +133,8 @@ def _fit(img: Image.Image, size: tuple[int, int], max_crop: float, faces: list[F
             fy -= 0.08 * ch
         else:
             fx, fy = w / 2, h / 2
-        left = min(max(fx - cw / 2, 0), w - cw)
-        top = min(max(fy - ch / 2, 0), h - ch)
+        left = max(0.0, min(fx - cw / 2, w - cw))
+        top = max(0.0, min(fy - ch / 2, h - ch))
         box = (left, top, left + cw, top + ch)
         return img.resize((W, H), Image.Resampling.LANCZOS, box=box, reducing_gap=3.0), (0, 0)
 

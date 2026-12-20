@@ -1,3 +1,6 @@
+[0.4.1]
+* Some photos (about 1 % of the sizes, e.g. cropped in Immich) were left out as unusable: "box offset can't be negative"
+
 [0.4.0]
 * Indoor colour photos with little colour (white walls, grey sheets) are no longer rendered in black and white
 * Brighter, more natural photos: the processing is now the one of the image tool of the offline firmware (automatic exposure and saturation, S-curve, range compression, dithering in sRGB instead of linear light)

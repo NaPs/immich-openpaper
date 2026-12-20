@@ -563,6 +563,18 @@ def scenario_tone():
     print(f"R12. tone processing of the firmware image tool; mid grey: {white:.0%} white dots")
 
 
+def scenario_crop_rounding():
+    """Photo sizes where the crop window, by rounding, went past the photo by a hair (Pillow: "box offset
+    can't be negative"): photos cropped in Immich have any size."""
+    from app.render import FaceBox, _fit
+    for size, panel in (((1440, 1476), (1200, 1600)), ((1476, 1440), (1600, 1200)),
+                        ((1476, 1440), (800, 480)), ((1440, 1476), (480, 800))):
+        for faces in ([], [FaceBox(0.0, 0.0, 0.05, 0.05)], [FaceBox(0.95, 0.95, 1.0, 1.0)]):
+            photo, offset = _fit(Image.new("RGB", size), panel, 0.40, faces)
+            assert photo.size == panel and offset == (0, 0), (size, panel, photo.size, offset)
+    print("R14. crop window kept inside the photo despite rounding (1440x1476 on 1200x1600…)")
+
+
 def scenario_dst():
     """DST changes: the requested sleep is the real duration until the next change."""
     for change, now, expected_h in (
@@ -591,6 +603,7 @@ async def main():
     scenario_dst()
     scenario_mono()
     scenario_tone()
+    scenario_crop_rounding()
     print("OK")
 
 
