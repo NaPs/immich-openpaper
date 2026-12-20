@@ -85,9 +85,6 @@ class Config:
         # Maximum share of the photo lost to cropping before switching to "contain" (margins)
         self.max_crop = c("MAX_CROP", "0.40", float)
         self.palette = get("PALETTE") or "calibrated"
-        self.saturation = c("SATURATION", "0.25", float)
-        self.contrast = c("CONTRAST", "0.15", float)
-        self.auto_exposure = c("AUTO_EXPOSURE", "true", _bool)
         self.use_faces = c("USE_FACES", "true", _bool)
 
         # --- Misc ---

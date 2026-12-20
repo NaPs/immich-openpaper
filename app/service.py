@@ -84,7 +84,7 @@ class FrameService:
         self.cfg = cfg
         self.immich = immich
         self.lock = asyncio.Lock()
-        self._render_slot = asyncio.Semaphore(1)   # one render at a time: bounded memory (~150 MB per 13" render)
+        self._render_slot = asyncio.Semaphore(1)   # one render at a time: bounded memory (~60 MB per 13" render)
         self.cache_dir = os.path.join(cfg.data_dir, "cache")
         os.makedirs(self.cache_dir, exist_ok=True)
         self.current: Slot | None = self._load_slot("current")
@@ -174,8 +174,7 @@ class FrameService:
 
     def render_options(self, display: str) -> RenderOptions:
         c = self.cfg
-        return RenderOptions(display=display, rotate=c.rotate, max_crop=c.max_crop, palette=c.palette,
-                             saturation=c.saturation, contrast=c.contrast, auto_exposure=c.auto_exposure)
+        return RenderOptions(display=display, rotate=c.rotate, max_crop=c.max_crop, palette=c.palette)
 
     def frame_is_portrait(self, display: str) -> bool:
         w, h = DISPLAY_SIZES[display]

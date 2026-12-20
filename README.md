@@ -130,9 +130,6 @@ The **Prüfen** button checks that the frame accepts the image.
 | `ROTATE` | `0` | 90/180/270 (counter-clockwise) when the frame hangs the other way round |
 | `MAX_CROP` | `0.40` | Maximum share of the photo lost to cropping |
 | `PALETTE` | `calibrated` | `calibrated` (measured colours) or `custom` (more saturated) |
-| `SATURATION` | `0.25` | Saturation boost |
-| `CONTRAST` | `0.15` | Strength of the S-curve |
-| `AUTO_EXPOSURE` | `true` | Automatic exposure |
 | `USE_FACES` | `true` | Crop around faces |
 | `METADATA_KEY` | `photoframe` | Asset metadata key where 0.1.x stored the counters (imported once) |
 | `PUBLIC_URL` | `CLOUDRON_APP_ORIGIN` | Public URL of the app, only used in messages |
@@ -168,21 +165,26 @@ Version 0.1.x stored them in the Immich asset metadata (`METADATA_KEY`): they ar
 
 ## Image processing
 
-Follows the pipeline of the firmware web UI (`epdoptimize` library, "Spectra 6 Profil (kalibriert)" profile):
+The same processing as the image tool of the offline firmware web UI with its default settings
+(`epdoptimize` library, "Spectra 6 Profil (kalibriert)" palette, automatic settings, Floyd-Steinberg): side by
+side on the panel, it gives brighter and more natural photos than the processing of 0.3.0.
 
 1. Immich **preview** of the photo, **including edits made in Immich** (crop, rotation): 1440 px on its shorter side
    by default, enough for both panels. Converted to sRGB using its ICC profile (smartphone photos are often
    Display P3).
 2. Crop to the panel size, centred on the faces found by Immich. If cropping would lose more than `MAX_CROP` of
    the photo, the whole photo is shown with white margins.
-3. Levels stretch, automatic exposure, S-curve (`CONTRAST`), saturation (`SATURATION`).
-4. Range compression into what the panel can show (its measured black and white).
-5. Floyd-Steinberg dithering, in linear light, to the **measured colours** of the panel. Black and white photos are
-   dithered to black and white only, without a green or blue cast.
-6. 4-bit BMP with the panel colour codes (0 black, 1 blue, 2 green, 3 red, 5 yellow, 6 white).
+3. Automatic exposure (half way to a mean luminance of 0.55, between -0.2 and +0.4 stop) and saturation (+15 %,
+   more for dull photos).
+4. S-curve: shadows unchanged, highlights compressed.
+5. Lightness (L*) brought into what the panel can show (its measured black and white); saturated colours are
+   moved less, so that they do not fade.
+6. Floyd-Steinberg dithering of the sRGB values to the **measured colours** of the panel. Black and white photos
+   (no colour at all) are dithered to black and white only, without a green or blue cast.
+7. 4-bit BMP with the panel colour codes (0 black, 1 blue, 2 green, 3 red, 5 yellow, 6 white).
 
-About 0.2 s (7") to 0.7 s (13") per photo, done in advance. An unreadable photo is left out for 6 hours and
-another one is prepared instead.
+Well under a second per photo, done in advance. An unreadable photo is left out for 6 hours and another one is
+prepared instead.
 
 ## Good to know
 

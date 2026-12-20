@@ -479,6 +479,46 @@ def scenario_mono():
           "a grey JPEG uses black and white only")
 
 
+def scenario_tone():
+    """Tone processing of the image tool of the offline firmware (calibrated palette, automatic settings)."""
+    from app.render import _auto_adjust, _compress_range, _tone_map, palette_colors
+
+    def grey(v):
+        return np.full((40, 40, 3), v, dtype=np.uint8)
+
+    # Exposure: half way to a mean luma of 0.55, at most -0.2 stop; saturation +0.15, more for dull photos
+    assert np.allclose(_auto_adjust(grey(140)), (0.5 * (0.55 - 140 / 255), 0.35))
+    assert np.allclose(_auto_adjust(grey(250)), (-0.2, 0.35))
+    red = grey(0)
+    red[..., 0] = 220
+    assert np.isclose(_auto_adjust(red)[1], 0.15)
+
+    # Shadows unchanged, highlights compressed (exponent 1.45), exposure in stops
+    ramp = np.arange(256, dtype=np.float64)[:, None].repeat(3, axis=1)[None]
+    out = _tone_map(ramp, 0.0, 0.0)[0, :, 0]
+    assert (out[:128] == np.arange(128)).all()
+    assert out[191] == np.floor(255 * (0.5 + ((191 / 255 - 0.5) / 0.5) ** 1.45 * 0.5) + 0.5) and out[255] == 255
+    assert _tone_map(np.array([[[100, 100, 100]]], float), -0.07, 0.0)[0, 0, 0] == 95
+
+    # Whole processing, against the output of the firmware image tool (port checked on a real photo)
+    colors = palette_colors("calibrated")
+    src = np.array([[[0, 0, 0], [255, 255, 255], [128, 128, 128], [200, 180, 160], [30, 60, 230],
+                     [220, 40, 40], [90, 140, 60], [240, 200, 170], [60, 50, 45]]], dtype=np.float64)
+    expected = [[27, 27, 27], [211, 211, 211], [120, 120, 120], [170, 145, 126], [9, 38, 246],
+                [230, 11, 11], [83, 135, 45], [221, 163, 129], [70, 58, 51]]
+    got = _compress_range(_tone_map(src, -0.07, 0.31), colors["black"], colors["white"])
+    diff = np.abs(got[0] - np.array(expected)).max()
+    assert diff <= 1, (got[0].astype(int).tolist(), expected)
+
+    # Mid-tones are not darkened: a mid grey gets about half white dots (30 % when dithered in linear light)
+    buf = io.BytesIO()
+    Image.fromarray(grey(128).repeat(12, axis=0).repeat(20, axis=1)).save(buf, "PNG")
+    codes = decode_bmp4(render(buf.getvalue(), RenderOptions(display="epd7")))
+    white = float((codes == 6).mean())
+    assert 0.42 < white < 0.58, white
+    print(f"R12. tone processing of the firmware image tool; mid grey: {white:.0%} white dots")
+
+
 def scenario_dst():
     """DST changes: the requested sleep is the real duration until the next change."""
     for change, now, expected_h in (
@@ -505,6 +545,7 @@ async def main():
     scenario_icc()
     scenario_dst()
     scenario_mono()
+    scenario_tone()
     print("OK")
 
 

@@ -68,10 +68,6 @@ class RenderOptions:
     rotate: int = 0
     max_crop: float = 0.40
     palette: str = "calibrated"
-    saturation: float = 0.25
-    contrast: float = 0.15
-    auto_exposure: bool = True
-    linear_dither: bool = True
     # Black and white photo (mean chroma below the threshold): dither to black and white only,
     # otherwise green and blue end up used as "dark greys" and tint the picture.
     # Real black and white photos are close to 0; indoor colour photos (white walls, a little
@@ -145,67 +141,177 @@ def _fit(img: Image.Image, size: tuple[int, int], max_crop: float, faces: list[F
 
 
 # ----------------------------------------------------------------------------- tone
+#
+# The processing of the image tool of the offline firmware web UI, with its default settings
+# (palette "Spectra 6 Profil (kalibriert)", automatic settings, Floyd-Steinberg): the settings of
+# GeneratePicture.computeProfileAwareDitherOptions(), applied as epdoptimize 1.2.0 does
+# (applyToneMapping, applyDynamicRangeCompression). Side by side on the panel, its output looks
+# better than our earlier processing (levels stretch, gamma exposure, dithering in linear light).
+#
+# Quirks of the tool, kept since they are part of what was compared:
+#  - the colours of its profile have no id, so the settings computed from the measured white,
+#    black and saturation of the panel always get their default value (highlight compression
+#    -0.5, no extra saturation for the dull pigments);
+#  - it asks for a "percentile" levels stretch, a mode unknown to epdoptimize: the source range
+#    is taken as L* 0..100.
+# One difference: the automatic settings are measured on the photo only, without the margins.
+
+# S-curve: shadows unchanged, highlights compressed (strength 0.9, highlightCompress -0.5)
+_HIGHLIGHT_EXPONENT = 1 - 0.9 * -0.5
+# Share of the way to the panel's black..white range (less for saturated colours, see below)
+_RANGE_STRENGTH = 0.85
+
+# sRGB -> linear light, per 8-bit value
+_LINEAR = np.where(np.arange(256) / 255 > 0.04045, ((np.arange(256) / 255 + 0.055) / 1.055) ** 2.4,
+                   np.arange(256) / 255 / 12.92)
+
+
+def _byte(x) -> np.ndarray:
+    """Math.round(clamp(x, 0, 255)): epdoptimize works on 8-bit values between the steps."""
+    return np.floor(np.clip(x, 0, 255) + 0.5)
+
 
 def _luma(x: np.ndarray) -> np.ndarray:
     return x[..., 0] * 0.2126 + x[..., 1] * 0.7152 + x[..., 2] * 0.0722
 
 
-def _tone_map(rgb: np.ndarray, opts: RenderOptions) -> np.ndarray:
-    """Adjustments for a reflective, low dynamic range display. rgb: float 0..1."""
-    x = rgb
-    lum = _luma(x)
+def _hsv_saturation(rgb: np.ndarray) -> np.ndarray:
+    mx = rgb.max(axis=-1)
+    return np.where(mx > 0, (mx - rgb.min(axis=-1)) / np.maximum(mx, 1e-9), 0.0)
 
-    # 1. Levels stretch on percentiles (as epdoptimize does, strength 0.85)
-    lo, hi = np.percentile(lum, [0.3, 99.9])
-    if hi - lo > 0.05:
-        stretched = (x - lo) / (hi - lo)
-        x = np.clip(x + 0.85 * (stretched - x), 0, 1)
 
-    # 2. Auto exposure: bring the mean luminance towards 0.5 (gamma on luminance)
-    if opts.auto_exposure:
-        lum = _luma(x)
-        mean = float(np.clip(lum.mean(), 0.05, 0.95))
-        gamma = np.log(0.5) / np.log(mean)
-        gamma = 1 + (float(np.clip(gamma, 0.7, 1.4)) - 1) * 0.6
-        new_lum = np.power(np.clip(lum, 1e-4, 1), gamma)
-        x = np.clip(x * (new_lum / np.clip(lum, 1e-4, None))[..., None], 0, 1)
+def _auto_adjust(photo: np.ndarray) -> tuple[float, float]:
+    """(exposure in stops, saturation boost) picked for the photo, as the tool does (one pixel in 16)."""
+    x = photo.reshape(-1, 3)[::16].astype(np.float64) / 255
+    lum = float((x[:, 0] * 0.299 + x[:, 1] * 0.587 + x[:, 2] * 0.114).mean())
+    sat = float(_hsv_saturation(x).mean())
+    exposure = min(0.4, max(-0.2, (0.55 - lum) * 0.5))
+    saturation = 0.15 + ((0.4 - sat) * 0.5 if sat < 0.4 else 0.0)
+    return exposure, saturation
 
-    # 3. S-curve for contrast
-    if opts.contrast:
-        s = x * x * (3 - 2 * x)
-        x = x + opts.contrast * (s - x)
 
-    # 4. Saturation (E Ink pigments are dull)
-    if opts.saturation:
-        lum = _luma(x)[..., None]
-        x = np.clip(lum + (x - lum) * (1 + opts.saturation), 0, 1)
+def _saturate(rgb: np.ndarray, factor: float) -> np.ndarray:
+    """Multiply the HSL saturation (epdoptimize applySaturation). Greys are left unchanged."""
+    out = rgb.copy()
+    x = rgb.reshape(-1, 3) / 255
+    mx, mn = x.max(axis=1), x.min(axis=1)
+    colour = mx > mn
+    x, mx, mn = x[colour], mx[colour], mn[colour]
+    light = (mx + mn) / 2
+    delta = mx - mn
+    sat = np.where(light > 0.5, delta / (2 - mx - mn), delta / np.maximum(mx + mn, 1e-6))
+    r, g, b = x[:, 0], x[:, 1], x[:, 2]
+    hue = np.select([mx == r, mx == g],
+                    [((g - b) / delta + np.where(g < b, 6, 0)) / 6, ((b - r) / delta + 2) / 6],
+                    ((r - g) / delta + 4) / 6)
+    c = (1 - np.abs(2 * light - 1)) * np.clip(sat * factor, 0, 1)
+    k = c * (1 - np.abs((hue * 6) % 2 - 1))
+    z = np.zeros_like(c)
+    sector = np.minimum(np.floor(hue * 6), 5).astype(np.intp)
+    choices = [(c, k, z), (k, c, z), (z, c, k), (z, k, c), (k, z, c), (c, z, k)]
+    new = np.stack([np.choose(sector, [ch[i] for ch in choices]) for i in range(3)], axis=1)
+    out.reshape(-1, 3)[colour] = _byte((new + (light - c / 2)[:, None]) * 255)
+    return out
 
-    return x
+
+def _tone_curve() -> np.ndarray:
+    v = np.arange(256) / 255
+    high = 0.5 + ((np.maximum(v, 0.5) - 0.5) / 0.5) ** _HIGHLIGHT_EXPONENT * 0.5
+    return _byte(np.where(v <= 0.5, v, high) * 255)
+
+
+_TONE_CURVE = _tone_curve()
+
+
+def _tone_map(rgb: np.ndarray, exposure: float, saturation: float) -> np.ndarray:
+    """Exposure, saturation, S-curve (epdoptimize applyToneMapping). rgb: 8-bit values, float."""
+    x = _byte(np.arange(256) * 2.0 ** exposure)[rgb.astype(np.intp)]
+    if saturation:
+        x = _saturate(x, max(0.0, 1 + saturation))
+    return _TONE_CURVE[x.astype(np.intp)]
+
+
+def _rgb_to_lab(rgb: np.ndarray) -> np.ndarray:
+    lin = _LINEAR[rgb.astype(np.intp)]
+    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
+    xyz = (r * 0.4124564 + g * 0.3575761 + b * 0.1804375,
+           r * 0.2126729 + g * 0.7151522 + b * 0.072175,
+           r * 0.0193339 + g * 0.119192 + b * 0.9503041)
+    fx, fy, fz = (np.where(t > 0.008856, np.cbrt(t), 7.787 * t + 16 / 116)
+                  for t in (xyz[0] / 0.95047, xyz[1], xyz[2] / 1.08883))
+    return np.stack([116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)], axis=-1)
+
+
+def _lab_to_rgb(l: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:  # noqa: E741
+    fy = (l + 16) / 116
+    x, y, z = (np.where(t > 0.206897, t ** 3, (t - 16 / 116) / 7.787) for t in (a / 500 + fy, fy, fy - b / 200))
+    x, z = x * 0.95047, z * 1.08883
+    lin = np.stack([x * 3.2404542 + y * -1.5371385 + z * -0.4985314,
+                    x * -0.969266 + y * 1.8760108 + z * 0.041556,
+                    x * 0.0556434 + y * -0.2040259 + z * 1.0572252], axis=-1)
+    srgb = np.where(lin > 0.0031308, 1.055 * np.maximum(lin, 0.0031308) ** (1 / 2.4) - 0.055, 12.92 * lin)
+    return _byte(srgb * 255)
+
+
+def _compress_range(rgb: np.ndarray, black, white) -> np.ndarray:
+    """Bring the lightness (L*) into the panel's black..white range (epdoptimize
+    applyDynamicRangeCompression, with its chroma guard). rgb: 8-bit values, float."""
+    black_l = _rgb_to_lab(np.array(black, dtype=np.float64))[0]
+    white_l = _rgb_to_lab(np.array(white, dtype=np.float64))[0]
+    lab = _rgb_to_lab(rgb)
+    l, a, b = lab[..., 0], lab[..., 1], lab[..., 2]  # noqa: E741
+    target = black_l + np.clip(l / 100, 0, 1) * (white_l - black_l)
+    sat = _hsv_saturation(rgb / 255)
+    t = np.clip((sat - 0.18) / 0.5, 0, 1)
+    amount = _RANGE_STRENGTH * (1 - t * t * (3 - 2 * t) * 0.85)   # saturated colours move less
+    out = _lab_to_rgb(l + (target - l) * amount, a, b)
+
+    # Chroma guard: a saturated colour that is lightened must not fade (keep 72 % of its saturation)
+    def fits(res, src_sat, src_luma):
+        return (_hsv_saturation(res / 255) >= np.maximum(0.12, src_sat * 0.72)) | (_luma(res) <= src_luma + 4)
+
+    bad = (target > l) & (sat >= 0.16)
+    bad[bad] = ~fits(out[bad], sat[bad], _luma(rgb[bad]))
+    if bad.any():
+        lb, tb, ab, bb = l[bad], target[bad], a[bad], b[bad]
+        src_sat, src_luma = sat[bad], _luma(rgb[bad])
+        low, high = np.zeros_like(lb), amount[bad]
+        best = rgb[bad].copy()
+        for _ in range(5):  # bisection on the amount, as epdoptimize does
+            mid = (low + high) / 2
+            cand = _lab_to_rgb(lb + (tb - lb) * mid, ab, bb)
+            ok = fits(cand, src_sat, src_luma)
+            low, high = np.where(ok, mid, low), np.where(ok, high, mid)
+            best[ok] = cand[ok]
+        out[bad] = best
+    return out
+
+
+def _process(photo: np.ndarray, colors: dict) -> np.ndarray:
+    """Whole tone processing of a uint8 photo. Every step works pixel by pixel: computed once per
+    distinct colour (a fraction of the pixels), which keeps the memory of a 13" render low."""
+    exposure, saturation = _auto_adjust(photo)
+    key = (photo[..., 0].astype(np.int32) << 16) | (photo[..., 1].astype(np.int32) << 8) | photo[..., 2]
+    uniq, inverse = np.unique(key.ravel(), return_inverse=True)
+    rgb = np.stack([uniq >> 16, (uniq >> 8) & 255, uniq & 255], axis=-1).astype(np.float64)
+    out = _compress_range(_tone_map(rgb, exposure, saturation), colors["black"], colors["white"])
+    return out.astype(np.uint8)[inverse].reshape(photo.shape)
 
 
 # ----------------------------------------------------------------------------- dithering
 
-def _srgb_to_linear8(a: np.ndarray) -> np.ndarray:
-    """0..255 sRGB -> 0..255 linear light (so that the optical mix of the dots is right)."""
-    a = a / 255.0
-    lin = np.where(a <= 0.04045, a / 12.92, ((a + 0.055) / 1.055) ** 2.4)
-    return lin * 255.0
-
-
-def _dither(canvas_rgb: np.ndarray, colors: dict, linear: bool, names: list[str] = COLOR_ORDER) -> np.ndarray:
-    """Floyd-Steinberg to the measured colours. Returns the panel colour codes (H, W)."""
+def _dither(canvas_rgb: np.ndarray, colors: dict, names: list[str] = COLOR_ORDER) -> np.ndarray:
+    """Floyd-Steinberg to the measured colours, on the sRGB values as the tool does. (In linear
+    light, which assumes an ideal mix of the dots, the photos had fewer white dots and looked too
+    dark on the panel.) canvas_rgb: uint8. Returns the panel colour codes (H, W)."""
     pal = np.array([colors[c] for c in names], dtype=np.float64)
-    img = canvas_rgb
-    if linear:
-        img = _srgb_to_linear8(img)
-        pal = _srgb_to_linear8(pal)
 
     pal_img = Image.new("P", (1, 1))
     flat = [int(round(v)) for rgb in pal for v in rgb]
     flat += flat[:3] * (256 - len(names))  # unused entries: copies of black
     pal_img.putpalette(flat)
 
-    src = Image.fromarray(np.clip(np.rint(img), 0, 255).astype(np.uint8), "RGB")
+    src = Image.fromarray(canvas_rgb, "RGB")
     q = src.quantize(palette=pal_img, dither=Image.Dither.FLOYDSTEINBERG)
     idx = np.asarray(q, dtype=np.uint8)
 
@@ -268,24 +374,21 @@ def render(image_bytes: bytes, opts: RenderOptions, faces: list[FaceBox] | None 
     img = _open_srgb(image_bytes, max(W, H))
 
     photo, (ox, oy) = _fit(img, canvas_size, opts.max_crop, faces or [])
-    x = np.asarray(photo, dtype=np.float32) / 255.0
-    chroma = float((x.max(axis=2) - x.min(axis=2)).mean())
+    x = np.asarray(photo, dtype=np.uint8)
+    chroma = float((x.max(axis=2) - x.min(axis=2)).mean()) / 255
     mono = chroma < opts.mono_threshold
     if mono:
-        x = np.repeat(_luma(x)[..., None], 3, axis=2)
-    x = _tone_map(x, opts)
+        x = np.repeat(_byte(_luma(x.astype(np.float32))).astype(np.uint8)[..., None], 3, axis=2)
 
     colors = palette_colors(opts.palette)
-    black = np.array(colors["black"], dtype=np.float32)
-    white = np.array(colors["white"], dtype=np.float32)
-    # Compress the range into what the panel can really show (its actual black and "paper" white)
-    x = black + x * (white - black)
+    x = _process(x, colors)
 
-    canvas = np.empty((canvas_size[1], canvas_size[0], 3), dtype=np.float32)
-    canvas[:] = white
+    # Margins: the panel's white, as is
+    canvas = np.empty((canvas_size[1], canvas_size[0], 3), dtype=np.uint8)
+    canvas[:] = colors["white"]
     canvas[oy:oy + x.shape[0], ox:ox + x.shape[1]] = x
 
-    codes = _dither(canvas, colors, opts.linear_dither, ["black", "white"] if mono else COLOR_ORDER)
+    codes = _dither(canvas, colors, ["black", "white"] if mono else COLOR_ORDER)
     if opts.rotate:
         # np.rot90 turns counter-clockwise
         codes = np.ascontiguousarray(np.rot90(codes, k=opts.rotate // 90))
