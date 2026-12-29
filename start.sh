@@ -21,9 +21,8 @@ IMMICH_ALBUM=Photo frame
 FRAME_USER=frame
 FRAME_PASSWORD=${frame_password}
 
-# Time zone (e.g. Europe/Paris) and time of the daily change
+# Time zone (e.g. Europe/Paris)
 TIMEZONE=UTC
-CHANGE_TIME=02:00
 TEMPLATE
 fi
 

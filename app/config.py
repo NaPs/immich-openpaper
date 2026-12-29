@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 import re
-from datetime import time
 from zoneinfo import ZoneInfo
 
 _KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -58,12 +57,9 @@ class Config:
         self.frame_user = get("FRAME_USER") or ""
         self.frame_password = get("FRAME_PASSWORD") or ""
 
-        # --- Schedule ---
+        # --- Time ---
         # TIMEZONE rather than TZ: the platform may set TZ in the container
         self.timezone = c("TIMEZONE", "UTC", ZoneInfo)
-        self.change_time = c("CHANGE_TIME", "02:00", time.fromisoformat)
-        # A slightly early wake-up (the ESP32 clock drifts) still counts as the new day
-        self.early_tolerance_min = c("EARLY_TOLERANCE_MIN", "20", int)
 
         # --- Selection ---
         # Never shown photos taken less than N days ago come first, most recent first

@@ -24,11 +24,11 @@ from app.service import FrameService, parse_etag
 from app.stats import StatsStore
 from tests.fake_immich import PARTNER, make_app, sample_photos
 
-service_module.INLINE_WAIT_SECONDS = 1.5   # faster tests
+service_module.INLINE_WAIT_SECONDS = 3.0   # faster tests (still generous for a cold first render)
 service_module.RETRY_SECONDS = 2
 
 ENV_KEYS = ("IMMICH_URL", "IMMICH_API_KEY", "IMMICH_ALBUM", "FRAME_USER", "FRAME_PASSWORD",
-            "CHANGE_TIME", "TIMEZONE", "DATA_DIR", "DEFAULT_DISPLAY", "PALETTE")
+            "TIMEZONE", "DATA_DIR", "DEFAULT_DISPLAY", "PALETTE")
 
 
 def samples(n: int = 4) -> list[str]:
@@ -56,7 +56,7 @@ def build(tmp: str, fake, **env) -> ClockService:
     for k in ENV_KEYS:
         os.environ.pop(k, None)
     os.environ.update({"IMMICH_URL": "http://immich", "IMMICH_API_KEY": "secret", "IMMICH_ALBUM": "Frame",
-                       "DATA_DIR": tmp, "DEFAULT_DISPLAY": "epd13", "CHANGE_TIME": "02:00",
+                       "DATA_DIR": tmp, "DEFAULT_DISPLAY": "epd13",
                        "TIMEZONE": "Europe/Paris", **env})
     cfg = Config()
     assert not cfg.check(), cfg.check()
@@ -111,98 +111,72 @@ async def scenario_main():
     # Firmware 0.1.41: with its stored validator empty (picture sent over Bluetooth, error message),
     # a 200 without Last-Modified is taken for "not modified" and never drawn
     assert r.headers.get("Last-Modified", "").endswith(" GMT"), r.headers
+    # The server does not tell the frame when to come back any more: the wake-up interval
+    # configured on the frame is the only one that counts
+    assert "X-OpenPaper-Sleep-Seconds" not in r.headers, r.headers
     etag = r.headers["ETag"]
     first = parse_etag(etag)[0]
     await settle(svc)
     assert shown(svc, first) == 1
     assert svc.next is not None and svc.next.asset_id != first, "the buffer must be ready and different"
-    # 9:40 -> next day 2:00 = 58,800 s (+30 s margin)
-    assert r.headers["X-OpenPaper-Sleep-Seconds"] == str(16 * 3600 + 20 * 60 + 30)
-    print("1. first display:", first[-4:], "| sleep", r.headers["X-OpenPaper-Sleep-Seconds"], "s")
+    print("1. first display:", first[-4:])
 
-    # 2. wake-up during the day: nothing changes -> 304
+    # 2. every pull gets a new photo, whatever the frame sends back (its ETag is only information)
     svc.clock += timedelta(hours=3)
     r = await svc.handle_frame(frame_headers("timer", etag))
-    assert r.status == 304 and r.headers["ETag"] == etag
-    print("2. same day: 304")
+    assert r.status == 200 and asset_of(r) != first, r.status
+    assert "X-OpenPaper-Sleep-Seconds" not in r.headers, r.headers
+    etag = r.headers["ETag"]
+    second = asset_of(r)
+    await settle(svc)
+    assert shown(svc, second) == 1
+    print("2. next pull (ETag sent back): a new photo", second[-4:])
 
-    # 2b. the frame lost its image (error message shown, no If-None-Match): today's photo is sent again
-    r = await svc.handle_frame(frame_headers("timer"))
-    assert r.status == 200 and r.headers["ETag"] == etag, "without an image, the frame gets today's photo"
-    # same thing when the local cache lost the image: rendered on the fly, in time
+    # 2b. the frame lost its image (error message shown, no If-None-Match): a new photo as well
     os.remove(os.path.join(tmp, "cache", "current.bmp"))
     r = await svc.handle_frame(frame_headers("timer"))
-    assert r.status == 200 and r.headers["ETag"] == etag
-    print("2b. frame without an image during the day: today's photo sent again (200, same ETag)")
-
-    # 3. next day, wake-up 10 minutes early (clock drift): new photo, served from the buffer
-    svc.clock = datetime(2026, 12, 7, 1, 50, tzinfo=svc.cfg.timezone)
-    buffered = svc.next.asset_id
-    t = time.perf_counter()
-    r = await svc.handle_frame(frame_headers("timer", etag))
-    dt = (time.perf_counter() - t) * 1000
-    assert r.status == 200 and asset_of(r) == buffered
-    assert dt < 200, dt
-    print(f"3. new day: photo {buffered[-4:]} served from the buffer in {dt:.0f} ms")
+    assert r.status == 200 and asset_of(r) != second, r.status
     etag = r.headers["ETag"]
     await settle(svc)
+    print("2b. frame without an image: a new photo (200)")
 
-    # 4. wake-up at 2:05: the 1:50 photo is today's photo -> 304
-    svc.clock = datetime(2026, 12, 7, 2, 5, tzinfo=svc.cfg.timezone)
-    r = await svc.handle_frame(frame_headers("timer", etag))
-    assert r.status == 304
-    print("4. 2:05: 304 (no double change)")
-
-    # 5. button (or new batteries: same wake-up reason): next photo, counted as shown, no penalty
-    before = parse_etag(etag)[0]
-    r = await svc.handle_frame(frame_headers("button", etag))
-    assert r.status == 200 and asset_of(r) != before
-    assert shown(svc, asset_of(r)) == 1 and shown(svc, before) == 1
-    etag = r.headers["ETag"]
-    await settle(svc)
-    print("5. button: next photo", asset_of(r)[-4:])
-
-    # 6. cache lost (counters kept): the frame's ETag is the reference
-    await svc.close()
-    shutil.rmtree(os.path.join(tmp, "cache"))
-    svc = build(tmp, fake)
-    svc.clock = datetime(2026, 12, 7, 18, 0, tzinfo=svc.cfg.timezone)
-    r = await svc.handle_frame(frame_headers("timer", etag))
-    assert r.status == 304
-    print("6. cache lost, same day: 304 thanks to the frame's ETag")
-    svc.kick("epd13")
-    await settle(svc)
-
-    # 7. three weeks of rotation
-    day = datetime(2026, 12, 8, 2, 1, tzinfo=svc.cfg.timezone)
+    # 3. rotation over 21 pulls: the least shown photos come first, no photo twice in a row
     order = []
-    for i in range(21):
-        svc.clock = day + timedelta(days=i)
+    for _ in range(21):
         r = await svc.handle_frame(frame_headers("timer", etag))
         assert r.status == 200, r.status
         etag = r.headers["ETag"]
         order.append(asset_of(r)[-2:])
         await settle(svc)
     stats = {p[0][-2:]: shown(svc, p[0]) for p in fake.state.photos}
-    print("7. order over 21 days:", " ".join(order))
+    print("3. order over 21 pulls:", " ".join(order))
     print("   times shown:", dict(sorted(stats.items())))
     assert max(stats.values()) - min(stats.values()) <= 1, "unbalanced rotation"
-    assert all(a != b for a, b in zip(order, order[1:], strict=False)), "the same photo two days in a row"
+    assert all(a != b for a, b in zip(order, order[1:], strict=False)), "the same photo twice in a row"
+
+    # 4. cache lost (counters kept): everything is computed again, the frame's ETag is the reference
+    await svc.close()
+    shutil.rmtree(os.path.join(tmp, "cache"))
+    svc = build(tmp, fake)
+    r = await svc.handle_frame(frame_headers("timer", etag))
+    assert r.status == 200 and asset_of(r) != parse_etag(etag)[0], r.status
+    print("4. cache lost: the photo is rendered again (200)")
+    await settle(svc)
 
     codes = decode_bmp4(r.body)
     assert codes.shape == (1600, 1200) and set(codes.flatten().tolist()) <= {0, 1, 2, 3, 5, 6}
-    print("8. 1200x1600 BMP (13\"), valid colour codes")
+    print("4. 1200x1600 BMP (13\"), valid colour codes")
     assert set(fake.state.search_shapes) == {"v3"}, fake.state.search_shapes
-    print("9. Immich search in the 3.2+ shape (filter/cursor), previews with size=preview&edited=true")
+    print("5. Immich search in the 3.2+ shape (filter/cursor), previews with size=preview&edited=true")
     assert_read_only(fake)
-    print("10. nothing written to Immich: the counters live in stats.json")
+    print("6. nothing written to Immich: the counters live in stats.json")
     await svc.close()
 
 
 # ----------------------------------------------------------------------------- regressions
 
 async def scenario_button():
-    """Button (or new batteries, same wake-up reason): a new photo at every press, counted as shown."""
+    """Every pull gets a new photo, whatever its wake-up reason: timer, button, new batteries…"""
     fake = make_app(sample_photos(samples()))
     svc = build(tempfile.mkdtemp(), fake)
     svc.kick("epd13")
@@ -213,15 +187,14 @@ async def scenario_button():
     for _ in range(3):  # presses, each once the buffer is ready
         r = await svc.handle_frame(frame_headers("button", etag))
         assert r.status == 200 and asset_of(r) != parse_etag(etag)[0], r.status
-        assert parse_etag(r.headers["ETag"])[1] == parse_etag(etag)[1], "a press must not move the daily change"
-        assert r.headers["X-OpenPaper-Sleep-Seconds"] == str(16 * 3600 + 20 * 60 + 30)
+        assert "X-OpenPaper-Sleep-Seconds" not in r.headers, r.headers
         etag = r.headers["ETag"]
         seen.append(asset_of(r))
         await settle(svc)
     assert sorted(seen) == sorted(p[0] for p in fake.state.photos), f"no back and forth between photos: {seen}"
     assert all(shown(svc, a) == 1 for a in seen)
 
-    # two presses in a row, the second before the buffer is ready: a photo, never an error
+    # two pulls in a row, the second before the buffer is ready: a photo, never an error
     r = await svc.handle_frame(frame_headers("button", etag))
     etag = r.headers["ETag"]
     r = await svc.handle_frame(frame_headers("button", etag))
@@ -235,17 +208,13 @@ async def scenario_button():
     assert r.status == 200 and asset_of(r) != parse_etag(etag)[0]
     etag = r.headers["ETag"]
     await settle(svc)
-
-    svc.clock = datetime(2026, 12, 7, 2, 1, tzinfo=svc.cfg.timezone)
-    r = await svc.handle_frame(frame_headers("timer", etag))
-    assert r.status == 200 and asset_of(r) != parse_etag(etag)[0]
-    print("R1. button / new batteries: next photo at every press, counted as shown; "
-          "presses in a row never give an error; the daily change still happens")
+    print("R1. every pull (button, new batteries, no ETag): a new photo, counted as shown; "
+          "pulls in a row never give an error")
     await svc.close()
 
 
 async def scenario_single_photo():
-    """Single-photo album: the daily change must not loop on 304 answers."""
+    """Single-photo album: there is no new photo to serve, the frame keeps the one it shows."""
     fake = make_app(sample_photos(samples(1))[:1])
     svc = build(tempfile.mkdtemp(), fake)
     svc.kick("epd13")
@@ -253,16 +222,18 @@ async def scenario_single_photo():
     assert r.status == 200
     etag = r.headers["ETag"]
     await settle(svc)
-    r = await svc.handle_frame(frame_headers("button", etag))
-    assert r.status == 304 and r.headers["ETag"] == etag, "single photo: the button keeps it"
-    for d in range(2):
-        svc.clock = datetime(2026, 12, 7 + d, 2, 1, tzinfo=svc.cfg.timezone)
-        r = await svc.handle_frame(frame_headers("timer", etag))
-        assert r.status == 200, f"day {d}: {r.status}"
-        assert int(r.headers["X-OpenPaper-Sleep-Seconds"]) > 80000
-        etag = r.headers["ETag"]
-        await settle(svc)
-    print("R2. single-photo album: one change a day, no 304 loop; the button keeps the photo")
+    for wake in ("button", "timer"):
+        r = await svc.handle_frame(frame_headers(wake, etag))
+        assert r.status == 304 and r.headers["ETag"] == etag, f"{wake}: single photo: the frame keeps it"
+    # the frame lost its image: it gets the photo back
+    r = await svc.handle_frame(frame_headers("timer"))
+    assert r.status == 200 and asset_of(r) == parse_etag(etag)[0]
+    etag = r.headers["ETag"]
+    # days later, same story: there is no daily change any more
+    svc.clock += timedelta(days=2)
+    r = await svc.handle_frame(frame_headers("timer", etag))
+    assert r.status == 304
+    print("R2. single-photo album: the frame keeps its photo (304), gets it back when it lost it")
     await svc.close()
 
 
@@ -279,16 +250,14 @@ async def scenario_partner_photos():
     etag = r.headers["ETag"]
     seen = [asset_of(r)]
     await settle(svc)
-    for d in range(4):
-        svc.clock = datetime(2026, 12, 7 + d, 2, 1, tzinfo=svc.cfg.timezone)
+    for _ in range(3):  # the whole album goes by in 3 more pulls (the 4th would be a draw again)
         r = await svc.handle_frame(frame_headers("timer", etag))
         assert r.status == 200
         etag = r.headers["ETag"]
         seen.append(asset_of(r))
         await settle(svc)
     assert seen[0] == photos[0][0], "the most recent photo, of another user, comes first"
-    # the whole album goes by in 4 days (the 5th day is a draw among all the photos again)
-    assert sorted(seen[:4]) == sorted(p[0] for p in photos), seen
+    assert sorted(seen) == sorted(p[0] for p in photos), seen
     assert shown(svc, photos[0][0]) == seen.count(photos[0][0])
     assert svc.permission_problems == [] and not svc.status()["warnings"]
     assert_read_only(fake)
@@ -332,7 +301,7 @@ async def scenario_legacy_import():
 
 
 async def scenario_immich_down():
-    """Immich unavailable at change time: quick answer, the frame keeps its photo."""
+    """Immich unavailable: quick answer, the frame keeps its photo."""
     fake = make_app(sample_photos(samples()))
     svc = build(tempfile.mkdtemp(), fake)
     svc.kick("epd13")
@@ -346,16 +315,17 @@ async def scenario_immich_down():
     t = time.perf_counter()
     r = await svc.handle_frame(frame_headers("timer", etag))
     dt = time.perf_counter() - t
-    assert r.status == 304 and r.headers["X-OpenPaper-Sleep-Seconds"] == str(service_module.RETRY_SECONDS)
+    assert r.status == 304, r.status
+    assert "X-OpenPaper-Sleep-Seconds" not in r.headers, r.headers
     assert dt < service_module.INLINE_WAIT_SECONDS + 0.5, dt
     assert svc.last_error
-    print(f"R4. Immich unavailable: 304 in {dt:.1f} s, retry in {service_module.RETRY_SECONDS} s")
+    print(f"R4. Immich unavailable: 304 in {dt:.1f} s, the frame comes back at its own interval")
     fake.state.down = False
     r = await svc.handle_frame(frame_headers("timer", etag))
     assert r.status == 200 and asset_of(r) != parse_etag(etag)[0], r.status
     await settle(svc)
     assert svc.last_error is None
-    print("    Immich back: the new photo is served at the next wake-up")
+    print("    Immich back: the new photo is served at the next pull")
 
     # Immich very slow at first contact (no image anywhere): quick 503 rather than a timeout
     fake2 = make_app(sample_photos(samples()))
@@ -385,7 +355,7 @@ async def scenario_bad_asset():
 
 
 async def scenario_http_layer():
-    """HTTP layer: authentication, 304 without a body, /status, /preview."""
+    """HTTP layer: authentication, 200 BMP with a new photo at every pull, /status, /preview."""
     import importlib
     tmp = tempfile.mkdtemp()
     fake = make_app(sample_photos(samples()))
@@ -408,13 +378,17 @@ async def scenario_http_layer():
             auth = ("frame", "pw")
             r = await c.get("/frame.bmp", headers=frame_headers("reset"), auth=auth)
             assert r.status_code == 200 and r.headers["content-type"] == "image/bmp" and len(r.content) == 960118
+            assert "x-openpaper-sleep-seconds" not in r.headers, r.headers
+            await settle(main_module.app.state.service)
             r2 = await c.get("/frame.bmp", headers=frame_headers("timer", r.headers["etag"]), auth=auth)
-            assert r2.status_code == 304 and r2.content == b"" and "x-openpaper-sleep-seconds" in r2.headers
+            assert r2.status_code == 200 and r2.content != r.content, "every pull serves a new photo"
+            assert parse_etag(r2.headers["etag"])[0] != parse_etag(r.headers["etag"])[0]
+            assert "x-openpaper-sleep-seconds" not in r2.headers, r2.headers
             s = (await c.get("/status", auth=auth)).json()
-            assert s["current"]["asset_id"] == parse_etag(r.headers["etag"])[0]
+            assert s["current"]["asset_id"] == parse_etag(r2.headers["etag"])[0]
             png = await c.get("/preview/current.png", auth=auth)
             assert png.status_code == 200 and png.content[:4] == b"\x89PNG"
-    print("R7. HTTP: Basic auth, 200 BMP, 304 without a body, /status, /preview")
+    print("R7. HTTP: Basic auth, 200 BMP with a new photo at every pull, no sleep header, /status, /preview")
 
 
 async def scenario_render_change():
@@ -434,7 +408,6 @@ async def scenario_render_change():
     # Restart with another palette: the buffer on disk is not served, a new one is rendered
     svc = build(tmp, fake, PALETTE="custom")
     assert svc.next is not None and svc.usable_next("epd13") is None, "buffer rendered with other settings"
-    svc.clock = datetime(2026, 12, 7, 2, 1, tzinfo=svc.cfg.timezone)
     r = await svc.handle_frame(frame_headers("timer", etag))
     assert r.status == 200 and r.body != old_bmp
     assert svc.current.render_key == svc.render_key("epd13")
@@ -450,7 +423,6 @@ async def scenario_render_change():
         json.dump(slot, f)
     svc = build(tmp, fake, PALETTE="custom")
     assert svc.next.render_key == "" and svc.usable_next("epd13") is None
-    svc.clock = datetime(2026, 12, 8, 2, 1, tzinfo=svc.cfg.timezone)
     r = await svc.handle_frame(frame_headers("timer", etag))
     assert r.status == 200 and svc.current.render_key == svc.render_key("epd13")
     print("R13. render settings or version changed: the prepared photo is rendered again")
@@ -472,7 +444,8 @@ def scenario_config():
     assert cfg.immich_api_key == "abc=def=", cfg.immich_api_key
     assert cfg.immich_album == "Takes precedence"
     assert cfg.frame_user == "frame" and cfg.frame_password == "x"
-    assert cfg.change_time.hour == 2 and any("CHANGE_TIME" in p for p in cfg.check()), cfg.check()
+    # CHANGE_TIME is no longer read: an old configuration must not cause an error
+    assert not any("CHANGE_TIME" in p for p in cfg.check()), cfg.check()
     assert str(cfg.timezone) == "UTC"
     os.environ.pop("IMMICH_ALBUM")
     print("R8. env file: CRLF, quotes, '=' in a value, last line without newline, invalid value reported")
@@ -575,19 +548,6 @@ def scenario_crop_rounding():
     print("R14. crop window kept inside the photo despite rounding (1440x1476 on 1200x1600…)")
 
 
-def scenario_dst():
-    """DST changes: the requested sleep is the real duration until the next change."""
-    for change, now, expected_h in (
-        ("02:00", datetime(2027, 3, 27, 22, 0), 4),   # night of the switch to summer time (2:00 does not exist)
-        ("04:00", datetime(2027, 3, 27, 22, 0), 5),   # 22:00 CET -> 4:00 CEST: 5 real hours
-        ("04:00", datetime(2027, 10, 30, 22, 0), 7),  # 22:00 CEST -> 4:00 CET: 7 real hours
-    ):
-        svc = build(tempfile.mkdtemp(), make_app([]), CHANGE_TIME=change)
-        got = svc.sleep_seconds(now.replace(tzinfo=svc.cfg.timezone))
-        assert got == expected_h * 3600 + 30, (change, now, got)
-    print("R10. DST changes: exact sleep duration (summer and winter)")
-
-
 async def main():
     await scenario_main()
     await scenario_button()
@@ -600,7 +560,6 @@ async def main():
     await scenario_render_change()
     scenario_config()
     scenario_icc()
-    scenario_dst()
     scenario_mono()
     scenario_tone()
     scenario_crop_rounding()
