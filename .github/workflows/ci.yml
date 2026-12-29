@@ -87,7 +87,9 @@ jobs:
   publish:
     name: Publish the image
     needs: [lint, package, test]
-    if: github.event_name == 'push'
+    # workflow_dispatch included: pushes to a fresh fork did not register runs (see the fork's
+    # event feed); dispatch publishes the same way, the release job stays tag-only
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
