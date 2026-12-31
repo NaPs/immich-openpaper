@@ -5,15 +5,12 @@ An invalid value does not crash the app: check() reports it and the app answers 
 """
 from __future__ import annotations
 
-import logging
 import os
 import re
 from datetime import time
 from zoneinfo import ZoneInfo
 
 _KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-
-log = logging.getLogger(__name__)
 
 
 def read_env_file(path: str) -> dict[str, str]:
@@ -45,6 +42,8 @@ class Config:
         self.data_dir = os.environ.get("DATA_DIR") or "/app/data"
         self._file = read_env_file(os.path.join(self.data_dir, "env"))
         self._problems: list[str] = []
+        # Values that are invalid but not fatal: reported in the log by main.py, never a 503
+        self.ignored: list[str] = []
         get, c = self._get, self._conv
 
         # --- Immich ---
@@ -111,15 +110,16 @@ class Config:
         return conv(default)
 
     def _optional_time(self, name: str) -> time | None:
-        """An HH:MM setting, or None when unset or invalid: an invalid value warns and is ignored,
-        it must not stop the app (an invalid CHANGE_TIME simply means "a new photo at every pull")."""
+        """An HH:MM setting, or None when unset or invalid: an invalid value is collected in
+        self.ignored (logged by main.py once logging is configured) and must not stop the app —
+        an invalid CHANGE_TIME simply means "a new photo at every pull"."""
         raw = self._get(name)
         if raw is None:
             return None
         try:
             return time.fromisoformat(raw)
         except ValueError:
-            log.warning("invalid %s=%r: ignored", name, raw)
+            self.ignored.append(f"invalid {name}={raw!r}: ignored")
             return None
 
     def check(self) -> list[str]:

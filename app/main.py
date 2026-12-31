@@ -32,6 +32,8 @@ logging.basicConfig(level=cfg.log_level if cfg.log_level in logging.getLevelName
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # otherwise one line per Immich request
 log = logging.getLogger("immich-openpaper")
+for message in cfg.ignored:  # invalid but not fatal (e.g. CHANGE_TIME=25:00): logged, never a 503
+    log.warning(message)
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 # Public URL of the app: set by Cloudron, or by hand elsewhere (only used in messages)
 PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("CLOUDRON_APP_ORIGIN") or "").rstrip("/")

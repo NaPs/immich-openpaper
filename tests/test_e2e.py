@@ -598,6 +598,7 @@ def scenario_config():
     assert cfg.frame_user == "frame" and cfg.frame_password == "x"
     # CHANGE_TIME=25:00 is invalid: it is ignored (a new photo at every pull), not an error
     assert cfg.change_time is None
+    assert cfg.ignored == ["invalid CHANGE_TIME='25:00': ignored"], cfg.ignored
     assert not any("CHANGE_TIME" in p for p in cfg.check()), cfg.check()
     assert str(cfg.timezone) == "UTC"
     # a valid CHANGE_TIME selects the daily change
