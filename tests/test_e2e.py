@@ -267,6 +267,67 @@ async def scenario_partner_photos():
     await svc.close()
 
 
+async def scenario_favorites():
+    """IMMICH_ALBUM=FAVORITES (exact, upper case): only photos marked as favorite are served."""
+    photos = sample_photos(samples())
+    fake = make_app(photos)
+    fake.state.favorites = {photos[0][0], photos[2][0]}
+    svc = build(tempfile.mkdtemp(), fake, IMMICH_ALBUM="FAVORITES")
+    svc.kick("epd13")
+    r = await svc.handle_frame(frame_headers("reset"))
+    assert r.status == 200 and asset_of(r) in fake.state.favorites, r.status
+    etag = r.headers["ETag"]
+    seen = [asset_of(r)]
+    await settle(svc)
+    for _ in range(3):  # the two favorites go by, the non-favorites never appear
+        r = await svc.handle_frame(frame_headers("timer", etag))
+        assert r.status == 200 and asset_of(r) in fake.state.favorites, r.status
+        etag = r.headers["ETag"]
+        seen.append(asset_of(r))
+        await settle(svc)
+    assert set(seen) == fake.state.favorites, f"the rotation must stay inside the favorites: {seen}"
+    assert all(shown(svc, p[0]) == 0 for p in photos if p[0] not in fake.state.favorites), "non-favorite shown"
+    # the sentinel is not looked up as an album name
+    assert not [c for c in fake.state.calls if "/api/albums" in c], fake.state.calls
+    await svc.close()
+    print("F1. IMMICH_ALBUM=FAVORITES: only favorites served and counted, no album lookup")
+
+    # case matters: "favorites" (lower case) is an album name, not the sentinel
+    fake2 = make_app(photos)
+    svc2 = build(tempfile.mkdtemp(), fake2, IMMICH_ALBUM="favorites")
+    try:
+        await svc2.candidates(fresh=True)
+        raise AssertionError("lower case must not be the sentinel")
+    except RuntimeError as exc:
+        assert "not found" in str(exc), exc
+    assert [c for c in fake2.state.calls if "/api/albums" in c], "the album must be looked up"
+    await svc2.close()
+    print("F2. \"favorites\" (lower case) stays an album name: looked up, not the sentinel")
+
+    # a single favorite behaves like a single-photo album: the frame keeps it (304)
+    fake3 = make_app(photos)
+    fake3.state.favorites = {photos[1][0]}
+    svc3 = build(tempfile.mkdtemp(), fake3, IMMICH_ALBUM="FAVORITES")
+    svc3.kick("epd13")
+    r = await svc3.handle_frame(frame_headers("reset"))
+    assert r.status == 200 and asset_of(r) == photos[1][0], r.status
+    etag = r.headers["ETag"]
+    await settle(svc3)
+    r = await svc3.handle_frame(frame_headers("timer", etag))
+    assert r.status == 304 and r.headers["ETag"] == etag, r.status
+    await svc3.close()
+    print("F3. single favorite: the frame keeps it (304), like a single-photo album")
+
+    # no favorite at all: like an empty album, the frame is not fed an error photo
+    fake4 = make_app(photos)
+    svc4 = build(tempfile.mkdtemp(), fake4, IMMICH_ALBUM="FAVORITES")
+    svc4.kick("epd13")
+    r = await svc4.handle_frame(frame_headers("reset"))
+    assert r.status == 503 and svc4.last_error and "album is empty" in svc4.last_error, (r.status, svc4.last_error)
+    await svc4.close()
+    print("F4. no favorite at all: 503 at first contact, the reason in /status")
+
+
 async def scenario_legacy_import():
     """Update from 0.1.x: the counters it stored in the Immich metadata are taken over, once."""
     photos = sample_photos(samples())
@@ -713,6 +774,7 @@ async def main():
     await scenario_button()
     await scenario_single_photo()
     await scenario_partner_photos()
+    await scenario_favorites()
     await scenario_legacy_import()
     await scenario_immich_down()
     await scenario_bad_asset()

@@ -12,6 +12,7 @@ sleeps until its next pull: the wake-up interval configured on the frame is the 
 
 * **New photo at every pull**: the frame always gets a different photo (default)
 * **Daily change**: `CHANGE_TIME=HH:MM` brings back one photo a day at that time
+* **Favorites**: `IMMICH_ALBUM=FAVORITES` serves only photos marked as favorite in Immich
 * **Rotation**: the least shown photos come first, recent and newly added photos are preferred
 * **Frame button = next photo**: pull on demand to try the rendering on the panel
 * **Shared albums**: the photos of every album member take part, with a read-only Immich API key

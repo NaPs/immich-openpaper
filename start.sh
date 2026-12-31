@@ -13,6 +13,7 @@ if [[ ! -f /app/data/env ]]; then
 # Restart the app after editing this file.
 
 # Immich server URL, API key (see the README for the permissions) and album name or id
+# (or FAVORITES, exact and upper case, for only photos marked as favorite)
 IMMICH_URL=https://immich.example.com
 IMMICH_API_KEY=
 IMMICH_ALBUM=Photo frame

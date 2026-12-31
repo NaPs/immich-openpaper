@@ -1,6 +1,10 @@
 """Minimal Immich API client (API key, x-api-key header). Checked against Immich 3.4 and 4.0-rc.
 
 API key permissions (read only): album.read, asset.read, asset.view, face.read.
+
+IMMICH_ALBUM=FAVORITES (the sentinel below, exact and upper case) serves only the photos
+marked as favorite in Immich: the search asks for the favorites, and isFavorite is checked
+again in the answer — the filter alone is an optimisation, the check is the guarantee.
 """
 from __future__ import annotations
 
@@ -17,6 +21,9 @@ from .selector import Candidate
 log = logging.getLogger(__name__)
 
 REQUIRED_PERMISSIONS = ("album.read", "asset.read", "asset.view", "face.read")
+# IMMICH_ALBUM sentinel: only photos marked as favorite (exact, upper case — an album
+# named "favorites" keeps working, and an album named "FAVORITES" can be picked by its id)
+FAVORITES = "FAVORITES"
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
 
@@ -81,21 +88,45 @@ class Immich:
     async def album_assets(self, album_id: str) -> list[dict]:
         """Photos of the album (no videos, nothing from the trash)."""
         try:
-            assets = await self._search(album_id)
+            assets = await self._search({"albumIds": {"any": [album_id]}})
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 400:
                 raise
             # Immich < 3.2 rejects the "filter/cursor" shape
             log.info("Immich 3.2+ search rejected (%s), using the legacy shape", exc.response.text[:200])
-            assets = await self._search_legacy(album_id)
+            assets = await self._search_legacy({"albumIds": [album_id]})
         return [a for a in assets if a.get("type") == "IMAGE" and not a.get("isTrashed")]
 
-    async def _search(self, album_id: str) -> list[dict]:
+    async def favorite_assets(self) -> list[dict]:
+        """Photos marked as favorite in Immich (IMMICH_ALBUM=FAVORITES): no videos, nothing from
+        the trash. The favorites filter is asked of the server — an optimisation, a server that
+        ignores it only costs a longer search; isFavorite is checked again in the answer, which
+        is the guarantee."""
+        try:
+            assets = await self._search({"isFavorite": {"eq": True}})
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 400:
+                raise
+            # Immich < 3.2 rejects the "filter/cursor" shape
+            log.info("Immich 3.2+ search rejected (%s), using the legacy shape", exc.response.text[:200])
+            try:
+                assets = await self._search_legacy({"isFavorite": True})
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 400:
+                    raise
+                # neither shape knows the favorites filter: search the library, the check below
+                # keeps only the favorites
+                log.info("the favorites filter is rejected (%s), searching the whole library",
+                         exc.response.text[:200])
+                assets = await self._search_legacy({})
+        return [a for a in assets if a.get("type") == "IMAGE" and not a.get("isTrashed")
+                and a.get("isFavorite")]
+
+    async def _search(self, filters: dict) -> list[dict]:
         """POST /search/metadata with filter/cursor (Immich 3.2 and later)."""
         assets, cursor = [], None
         while True:
-            body = {"filter": {"albumIds": {"any": [album_id]}, "type": {"eq": "IMAGE"}},
-                    "withExif": True, "size": 1000}
+            body = {"filter": {"type": {"eq": "IMAGE"}, **filters}, "withExif": True, "size": 1000}
             if cursor:
                 body["cursor"] = cursor
             r = await self.http.post("/search/metadata", json=body)
@@ -106,12 +137,12 @@ class Immich:
             if not cursor:
                 return assets
 
-    async def _search_legacy(self, album_id: str) -> list[dict]:
+    async def _search_legacy(self, extra: dict) -> list[dict]:
         """Immich < 3.2: flat fields and page-based pagination."""
         assets, page = [], 1
         while page:
             r = await self.http.post("/search/metadata", json={
-                "albumIds": [album_id], "type": "IMAGE", "withExif": True, "page": page, "size": 1000,
+                "type": "IMAGE", "withExif": True, "page": page, "size": 1000, **extra,
             })
             r.raise_for_status()
             block = r.json()["assets"]
@@ -122,10 +153,17 @@ class Immich:
     # ------------------------------------------------------------------ candidates
 
     async def candidates(self, album: str) -> list[Candidate]:
-        """Photos of the album, without their counters (kept locally, see stats.py)."""
-        album_id = await self.album_id(album)
+        """Photos of the album — or of the favorites, for the FAVORITES sentinel — without their
+        counters (kept locally, see stats.py)."""
+        if album == FAVORITES:
+            assets = await self.favorite_assets()
+            if not assets:
+                log.warning("IMMICH_ALBUM=FAVORITES: no photo is marked as favorite in Immich")
+        else:
+            album_id = await self.album_id(album)
+            assets = await self.album_assets(album_id)
         out = []
-        for a in await self.album_assets(album_id):
+        for a in assets:
             w, h = _dimensions(a)
             taken = (parse_dt((a.get("exifInfo") or {}).get("dateTimeOriginal"))
                      or parse_dt(a.get("fileCreatedAt"))

@@ -19,6 +19,8 @@ exact format of the Spectra 6 panel. The frame has nothing to compute: it downlo
   come back. The frame button shows the next photo.
 
 - **Rotation**: the least shown photos come first, new and recent photos are preferred.
+- **Favorites**: `IMMICH_ALBUM=FAVORITES` (exact, upper case) — only photos you marked as favorite in
+  Immich take part; an album named `favorites` keeps working, an album named `FAVORITES` is picked by its id.
 - **Shared albums**: the photos of every member of the album take part; the Immich API key is read-only.
 - **No database**: the counters live in a small JSON file, `/app/data/stats.json`, part of the app backups.
 - **Pre-rendered buffer**: the next photo is ready in advance; every pull is served in milliseconds.
@@ -120,7 +122,7 @@ The **Prüfen** button checks that the frame accepts the image.
 | :--- | :--- | :--- |
 | `IMMICH_URL` | | Immich URL, e.g. `https://immich.example.com` |
 | `IMMICH_API_KEY` | | API key (see above) |
-| `IMMICH_ALBUM` | | Album name or id |
+| `IMMICH_ALBUM` | | Album name or id — or `FAVORITES` (exact, upper case) for only photos marked as favorite in Immich |
 | `FRAME_USER`, `FRAME_PASSWORD` | | HTTP Basic Auth of the frame (and of `/status`, `/preview`) |
 | `TIMEZONE` | `UTC` | Time zone, e.g. `Europe/Paris` (not `TZ`, which the platform may set) |
 | `CHANGE_TIME` | *(unset)* | `HH:MM`: daily change (the 0.4.x behaviour, with `X-OpenPaper-Sleep-Seconds`). Unset or invalid: a new photo at every pull |

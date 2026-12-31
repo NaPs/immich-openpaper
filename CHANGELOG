@@ -1,4 +1,6 @@
 [unreleased]
+* IMMICH_ALBUM=FAVORITES (exact, upper case): only the photos marked as favorite in Immich are served;
+  the change behaviour (CHANGE_TIME) applies to them like to any album
 * The change behaviour is optional, selected by CHANGE_TIME: unset or invalid (the default) serves a new
   photo at every pull of the frame; a valid HH:MM brings back the daily change of 0.4.x, with the
   X-OpenPaper-Sleep-Seconds header and EARLY_TOLERANCE_MIN

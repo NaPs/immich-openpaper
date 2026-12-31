@@ -26,6 +26,7 @@ def make_app(photos: list[tuple], permissions: list[str] | None = None) -> FastA
     st.down = False          # Immich unavailable (502)
     st.delay = 0.0           # latency added to every request
     st.permissions = permissions if permissions is not None else ["all"]
+    st.favorites = set()     # asset ids marked as favorite in Immich
 
     def owner(p):
         return p[3] if len(p) > 3 else ME
@@ -36,7 +37,8 @@ def make_app(photos: list[tuple], permissions: list[str] | None = None) -> FastA
             w, h = Image.open(io.BytesIO(data)).size
         except Exception:  # corrupt file: Immich has no dimensions either
             w, h = None, None
-        return {"id": pid, "type": "IMAGE", "isTrashed": False, "width": w, "height": h, "ownerId": owner(p),
+        return {"id": pid, "type": "IMAGE", "isTrashed": False, "isFavorite": pid in st.favorites,
+                "width": w, "height": h, "ownerId": owner(p),
                 "fileCreatedAt": taken.isoformat().replace("+00:00", "Z"),
                 "exifInfo": {"dateTimeOriginal": taken.isoformat()}}
 
@@ -73,11 +75,20 @@ def make_app(photos: list[tuple], permissions: list[str] | None = None) -> FastA
         body = await request.json()
         st.search_shapes.append("v3" if "filter" in body else "legacy")
         size = body.get("size", 250)
-        assert "filter" in body and "page" not in body and "albumIds" not in body, body
-        assert body["filter"] == {"albumIds": {"any": [ALBUM_ID]}, "type": {"eq": "IMAGE"}}, body
-        page = int(body.get("cursor") or 1)
-        items = [asset(p) for p in st.photos][(page - 1) * size: page * size]
-        more = str(page + 1) if page * size < len(st.photos) else None
+        if "filter" in body:
+            assert "page" not in body and "albumIds" not in body, body
+            f = body["filter"]
+            assert f == {"type": {"eq": "IMAGE"}, "albumIds": {"any": [ALBUM_ID]}} or \
+                   f == {"type": {"eq": "IMAGE"}, "isFavorite": {"eq": True}}, body
+            favorites = "isFavorite" in f
+        else:
+            assert body.get("type") == "IMAGE" and body.get("withExif") is True, body
+            assert body.get("albumIds") in (None, [ALBUM_ID]), body
+            favorites = body.get("isFavorite", False)
+        pool = [p for p in st.photos if p[0] in st.favorites] if favorites else st.photos
+        page = int(body.get("cursor") or body.get("page") or 1)
+        items = [asset(p) for p in pool][(page - 1) * size: page * size]
+        more = str(page + 1) if page * size < len(pool) else None
         return {"albums": {"total": 0, "count": 0, "items": [], "facets": []},
                 "assets": {"total": len(items), "count": len(items), "items": items, "facets": [],
                            "nextPage": None, "nextCursor": more}}
