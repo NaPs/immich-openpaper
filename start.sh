@@ -23,6 +23,11 @@ FRAME_PASSWORD=${frame_password}
 
 # Time zone (e.g. Europe/Paris)
 TIMEZONE=UTC
+
+# Optional: daily change (the behaviour up to 0.4.x). Set CHANGE_TIME to HH:MM to get a new
+# photo once a day at that time, with X-OpenPaper-Sleep-Seconds; leave it unset (or invalid)
+# for a new photo at every pull of the frame.
+#CHANGE_TIME=02:00
 TEMPLATE
 fi
 

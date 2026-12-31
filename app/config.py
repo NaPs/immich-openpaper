@@ -5,11 +5,15 @@ An invalid value does not crash the app: check() reports it and the app answers 
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
+from datetime import time
 from zoneinfo import ZoneInfo
 
 _KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+log = logging.getLogger(__name__)
 
 
 def read_env_file(path: str) -> dict[str, str]:
@@ -60,6 +64,11 @@ class Config:
         # --- Time ---
         # TIMEZONE rather than TZ: the platform may set TZ in the container
         self.timezone = c("TIMEZONE", "UTC", ZoneInfo)
+        # CHANGE_TIME=HH:MM selects the daily change (the original behaviour, with the
+        # X-OpenPaper-Sleep-Seconds header). Unset or invalid: a new photo at every pull.
+        self.change_time = self._optional_time("CHANGE_TIME")
+        # A slightly early wake-up (the ESP32 clock drifts) still counts as the new day
+        self.early_tolerance_min = c("EARLY_TOLERANCE_MIN", "20", int)
 
         # --- Selection ---
         # Never shown photos taken less than N days ago come first, most recent first
@@ -100,6 +109,18 @@ class Config:
             except Exception:
                 self._problems.append(f"invalid {name}={raw!r}")
         return conv(default)
+
+    def _optional_time(self, name: str) -> time | None:
+        """An HH:MM setting, or None when unset or invalid: an invalid value warns and is ignored,
+        it must not stop the app (an invalid CHANGE_TIME simply means "a new photo at every pull")."""
+        raw = self._get(name)
+        if raw is None:
+            return None
+        try:
+            return time.fromisoformat(raw)
+        except ValueError:
+            log.warning("invalid %s=%r: ignored", name, raw)
+            return None
 
     def check(self) -> list[str]:
         problems = list(self._problems)

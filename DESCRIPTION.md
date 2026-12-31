@@ -1,6 +1,8 @@
-Immich OpenPaper serves **a new photo at every pull** from an [Immich](https://immich.app) album to a
+Immich OpenPaper serves photos from an [Immich](https://immich.app) album to a
 [paperlesspaper](https://paperlesspaper.de) OpenPaper E Ink frame running the
-[offline firmware](https://github.com/paperlesspaper/paperlesspaper-firmware-offline).
+[offline firmware](https://github.com/paperlesspaper/paperlesspaper-firmware-offline):
+**a new photo at every pull** by default, or **once a day at a set time** (`CHANGE_TIME`, the behaviour
+up to 0.4.x, with the `X-OpenPaper-Sleep-Seconds` header).
 
 The photo is resized, cropped around the faces found by Immich, tone mapped and dithered on the
 server, to the exact format of the Spectra 6 panel. The frame only downloads and shows it, then
@@ -8,7 +10,8 @@ sleeps until its next pull: the wake-up interval configured on the frame is the 
 
 ### Features
 
-* **New photo at every pull**: the frame always gets a different photo
+* **New photo at every pull**: the frame always gets a different photo (default)
+* **Daily change**: `CHANGE_TIME=HH:MM` brings back one photo a day at that time
 * **Rotation**: the least shown photos come first, recent and newly added photos are preferred
 * **Frame button = next photo**: pull on demand to try the rendering on the panel
 * **Shared albums**: the photos of every album member take part, with a read-only Immich API key

@@ -10,7 +10,7 @@ import shutil
 import tempfile
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import numpy as np
@@ -28,7 +28,7 @@ service_module.INLINE_WAIT_SECONDS = 3.0   # faster tests (still generous for a 
 service_module.RETRY_SECONDS = 2
 
 ENV_KEYS = ("IMMICH_URL", "IMMICH_API_KEY", "IMMICH_ALBUM", "FRAME_USER", "FRAME_PASSWORD",
-            "TIMEZONE", "DATA_DIR", "DEFAULT_DISPLAY", "PALETTE")
+            "TIMEZONE", "DATA_DIR", "DEFAULT_DISPLAY", "PALETTE", "CHANGE_TIME", "EARLY_TOLERANCE_MIN")
 
 
 def samples(n: int = 4) -> list[str]:
@@ -239,7 +239,9 @@ async def scenario_single_photo():
 
 async def scenario_partner_photos():
     """Shared album: the photos of other users take part in the rotation like the others."""
-    photos = sample_photos(samples())
+    # Dates relative to now: the "most recent photo" must still be inside the FRESH_DAYS window
+    # for the first-pull assertion below — a fixed date would age out of it (it did: 2026-12-31)
+    photos = sample_photos(samples(), start=datetime.now(timezone.utc))
     # the most recent one belongs to another user: picked first (new photo rule)
     photos[0] = (*photos[0], PARTNER)
     read_only = ["album.read", "asset.read", "asset.view", "face.read"]
@@ -388,7 +390,26 @@ async def scenario_http_layer():
             assert s["current"]["asset_id"] == parse_etag(r2.headers["etag"])[0]
             png = await c.get("/preview/current.png", auth=auth)
             assert png.status_code == 200 and png.content[:4] == b"\x89PNG"
-    print("R7. HTTP: Basic auth, 200 BMP with a new photo at every pull, no sleep header, /status, /preview")
+
+    # daily mode (CHANGE_TIME set): the sleep header goes out over HTTP as well
+    daily = build(tempfile.mkdtemp(), fake, FRAME_USER="frame", FRAME_PASSWORD="pw", CHANGE_TIME="02:00")
+
+    async def daily_lifespan(app):
+        app.state.service = daily
+        daily.kick("epd13")
+        yield
+        await daily.close()
+    main_module.app.router.lifespan_context = asynccontextmanager(daily_lifespan)
+    async with main_module.app.router.lifespan_context(main_module.app):
+        transport = httpx.ASGITransport(app=main_module.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://frame") as c:
+            r = await c.get("/frame.bmp", headers=frame_headers("reset"), auth=("frame", "pw"))
+            assert r.status_code == 200 and "x-openpaper-sleep-seconds" in r.headers, r.headers
+            assert r.headers["x-openpaper-sleep-seconds"] == str(16 * 3600 + 20 * 60 + 30), r.headers
+            s = (await c.get("/status", auth=("frame", "pw"))).json()
+            assert "period" in s, s
+    print("R7. HTTP: Basic auth, 200 BMP with a new photo at every pull, no sleep header, /status, /preview; "
+          "CHANGE_TIME set: sleep header + period in /status")
 
 
 async def scenario_render_change():
@@ -429,6 +450,137 @@ async def scenario_render_change():
     await svc.close()
 
 
+# ----------------------------------------------------------------------------- CHANGE_TIME (daily change)
+
+async def scenario_daily():
+    """CHANGE_TIME set: the original behaviour — one change a day, the sleep header, the button."""
+    tmp = tempfile.mkdtemp()
+    fake = make_app(sample_photos(samples()))
+    svc = build(tmp, fake, CHANGE_TIME="02:00")
+    assert svc.cfg.change_time is not None and svc.cfg.early_tolerance_min == 20
+
+    # 1. first contact: no image anywhere; the start-up buffer is awaited
+    svc.kick("epd13")
+    r = await svc.handle_frame(frame_headers("reset"))
+    assert r.status == 200 and len(r.body) == 960118, r.status
+    assert r.headers.get("Last-Modified", "").endswith(" GMT"), r.headers
+    etag = r.headers["ETag"]
+    first = parse_etag(etag)[0]
+    await settle(svc)
+    assert shown(svc, first) == 1
+    # 9:40 -> next day 2:00 = 16 h 20 min (+30 s margin)
+    assert r.headers["X-OpenPaper-Sleep-Seconds"] == str(16 * 3600 + 20 * 60 + 30), r.headers
+    print("D1. first display:", first[-4:], "| sleep", r.headers["X-OpenPaper-Sleep-Seconds"], "s")
+
+    # 2. wake-up during the day: nothing changes -> 304 with the sleep header
+    svc.clock += timedelta(hours=3)
+    r = await svc.handle_frame(frame_headers("timer", etag))
+    assert r.status == 304 and r.headers["ETag"] == etag, r.status
+    assert "X-OpenPaper-Sleep-Seconds" in r.headers, r.headers
+    print("D2. same day: 304")
+
+    # 2b. the frame lost its image (no If-None-Match): today's photo is sent again
+    r = await svc.handle_frame(frame_headers("timer"))
+    assert r.status == 200 and r.headers["ETag"] == etag, "without an image, the frame gets today's photo"
+    # same thing when the local cache lost the image: rendered on the fly, in time
+    os.remove(os.path.join(tmp, "cache", "current.bmp"))
+    r = await svc.handle_frame(frame_headers("timer"))
+    assert r.status == 200 and r.headers["ETag"] == etag
+    print("D2b. frame without an image during the day: today's photo sent again (200, same ETag)")
+
+    # 3. next day, wake-up 10 minutes early (clock drift, within the tolerance): new photo from the buffer
+    svc.clock = datetime(2026, 12, 7, 1, 50, tzinfo=svc.cfg.timezone)
+    buffered = svc.next.asset_id
+    r = await svc.handle_frame(frame_headers("timer", etag))
+    assert r.status == 200 and asset_of(r) == buffered, r.status
+    etag = r.headers["ETag"]
+    await settle(svc)
+    print("D3. new day (early wake-up): the buffered photo is served")
+
+    # 4. wake-up at 2:05: the 1:50 photo is today's photo -> 304 (no double change)
+    svc.clock = datetime(2026, 12, 7, 2, 5, tzinfo=svc.cfg.timezone)
+    r = await svc.handle_frame(frame_headers("timer", etag))
+    assert r.status == 304, r.status
+    print("D4. 2:05: 304 (no double change)")
+
+    # 5. button (or new batteries: same wake-up reason): next photo, counted as shown, no penalty
+    before = parse_etag(etag)[0]
+    r = await svc.handle_frame(frame_headers("button", etag))
+    assert r.status == 200 and asset_of(r) != before, r.status
+    assert shown(svc, asset_of(r)) == 1 and shown(svc, before) == 1
+    assert "X-OpenPaper-Sleep-Seconds" in r.headers, r.headers
+    etag = r.headers["ETag"]
+    await settle(svc)
+    print("D5. button: next photo", asset_of(r)[-4:])
+
+    # 6. cache lost (counters kept), same day: 304 thanks to the frame's ETag
+    await svc.close()
+    shutil.rmtree(os.path.join(tmp, "cache"))
+    svc = build(tmp, fake, CHANGE_TIME="02:00")
+    svc.clock = datetime(2026, 12, 7, 18, 0, tzinfo=svc.cfg.timezone)
+    r = await svc.handle_frame(frame_headers("timer", etag))
+    assert r.status == 304, r.status
+    print("D6. cache lost, same day: 304 thanks to the frame's ETag")
+    await svc.close()
+
+
+async def scenario_daily_single_photo():
+    """CHANGE_TIME set, single-photo album: one change a day (200, same photo), no 304 loop."""
+    fake = make_app(sample_photos(samples(1))[:1])
+    svc = build(tempfile.mkdtemp(), fake, CHANGE_TIME="02:00")
+    svc.kick("epd13")
+    r = await svc.handle_frame(frame_headers("reset"))
+    assert r.status == 200
+    etag = r.headers["ETag"]
+    await settle(svc)
+    r = await svc.handle_frame(frame_headers("button", etag))
+    assert r.status == 304 and r.headers["ETag"] == etag, "single photo: the button keeps it"
+    for d in range(2):
+        svc.clock = datetime(2026, 12, 7 + d, 2, 1, tzinfo=svc.cfg.timezone)
+        r = await svc.handle_frame(frame_headers("timer", etag))
+        assert r.status == 200, f"day {d}: {r.status}"
+        assert int(r.headers["X-OpenPaper-Sleep-Seconds"]) > 80000, r.headers
+        etag = r.headers["ETag"]
+        await settle(svc)
+    print("D7. single-photo album with CHANGE_TIME: one change a day (200), the button keeps the photo")
+    await svc.close()
+
+
+async def scenario_daily_immich_down():
+    """CHANGE_TIME set, Immich down at change time: 304 and the frame is asked to retry."""
+    fake = make_app(sample_photos(samples()))
+    svc = build(tempfile.mkdtemp(), fake, CHANGE_TIME="02:00")
+    svc.kick("epd13")
+    r = await svc.handle_frame(frame_headers("reset"))
+    etag = r.headers["ETag"]
+    await settle(svc)
+    svc.next = None
+    fake.state.down = True
+    svc.clock = datetime(2026, 12, 8, 1, 55, tzinfo=svc.cfg.timezone)  # due, but nothing can be rendered
+    r = await svc.handle_frame(frame_headers("timer", etag))
+    assert r.status == 304, r.status
+    assert r.headers["X-OpenPaper-Sleep-Seconds"] == str(service_module.RETRY_SECONDS), r.headers
+    fake.state.down = False
+    await svc.close()
+    print("D8. Immich down at change time: 304 + retry in", service_module.RETRY_SECONDS, "s")
+
+
+def scenario_dst():
+    """DST changes: the requested sleep is the real duration until the next change."""
+    for change, now, expected_h in (
+        ("02:00", datetime(2027, 3, 27, 22, 0), 4),   # night of the switch to summer time (2:00 does not exist)
+        ("04:00", datetime(2027, 3, 27, 22, 0), 5),   # 22:00 CET -> 4:00 CEST: 5 real hours
+        ("04:00", datetime(2027, 10, 30, 22, 0), 7),  # 22:00 CEST -> 4:00 CET: 7 real hours
+    ):
+        svc = build(tempfile.mkdtemp(), make_app([]), CHANGE_TIME=change)
+        got = svc.sleep_seconds(now.replace(tzinfo=svc.cfg.timezone))
+        assert got == expected_h * 3600 + 30, (change, now, got)
+    # without CHANGE_TIME there is no sleep to ask for
+    svc = build(tempfile.mkdtemp(), make_app([]))
+    assert svc.sleep_seconds(datetime(2026, 12, 6, 9, 40, tzinfo=svc.cfg.timezone)) is None
+    print("D9. DST changes: exact sleep duration (summer and winter); every-pull mode: no sleep")
+
+
 def scenario_config():
     tmp = tempfile.mkdtemp()
     with open(os.path.join(tmp, "env"), "w", newline="") as f:
@@ -444,11 +596,18 @@ def scenario_config():
     assert cfg.immich_api_key == "abc=def=", cfg.immich_api_key
     assert cfg.immich_album == "Takes precedence"
     assert cfg.frame_user == "frame" and cfg.frame_password == "x"
-    # CHANGE_TIME is no longer read: an old configuration must not cause an error
+    # CHANGE_TIME=25:00 is invalid: it is ignored (a new photo at every pull), not an error
+    assert cfg.change_time is None
     assert not any("CHANGE_TIME" in p for p in cfg.check()), cfg.check()
     assert str(cfg.timezone) == "UTC"
+    # a valid CHANGE_TIME selects the daily change
+    os.environ["CHANGE_TIME"] = "07:30"
+    cfg = Config()
+    assert cfg.change_time is not None and cfg.change_time.hour == 7 and cfg.change_time.minute == 30
+    os.environ.pop("CHANGE_TIME")
     os.environ.pop("IMMICH_ALBUM")
-    print("R8. env file: CRLF, quotes, '=' in a value, last line without newline, invalid value reported")
+    print("R8. env file: CRLF, quotes, '=' in a value, last line without newline; "
+          "invalid CHANGE_TIME ignored, valid one selects the daily change")
 
 
 def scenario_icc():
@@ -558,6 +717,10 @@ async def main():
     await scenario_bad_asset()
     await scenario_http_layer()
     await scenario_render_change()
+    await scenario_daily()
+    await scenario_daily_single_photo()
+    await scenario_daily_immich_down()
+    scenario_dst()
     scenario_config()
     scenario_icc()
     scenario_mono()

@@ -1,7 +1,11 @@
 [unreleased]
-* A new photo at every pull of the frame: the daily change is gone, and so are CHANGE_TIME and EARLY_TOLERANCE_MIN (an old env file keeps working, they are ignored)
-* The server no longer sends X-OpenPaper-Sleep-Seconds: the wake-up interval configured on the frame is the only one that counts
-* A single-photo album: the frame keeps the photo it shows (304) instead of refreshing it pointlessly
+* The change behaviour is optional, selected by CHANGE_TIME: unset or invalid (the default) serves a new
+  photo at every pull of the frame; a valid HH:MM brings back the daily change of 0.4.x, with the
+  X-OpenPaper-Sleep-Seconds header and EARLY_TOLERANCE_MIN
+* Without CHANGE_TIME: no X-OpenPaper-Sleep-Seconds — the wake-up interval configured on the frame is the
+  only one that counts
+* Without CHANGE_TIME, a single-photo album: the frame keeps the photo it shows (304) instead of refreshing
+  it pointlessly
 
 [0.4.1]
 * Some photos (about 1 % of the sizes, e.g. cropped in Immich) were left out as unusable: "box offset can't be negative"

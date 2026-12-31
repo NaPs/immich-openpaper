@@ -1,4 +1,4 @@
-"""Frame logic: serve a new photo at every pull of the frame, pre-rendered buffer.
+"""Frame logic: which image to serve, when to change it, pre-rendered buffer.
 
 Immich holds the photos; the display counters live in DATA_DIR/stats.json (see stats.py).
 The frame itself knows which photo it shows: the ETag we send it holds the asset
@@ -6,18 +6,24 @@ id and the start of the photo's period, and the frame sends it back on every
 pull in If-None-Match. The files of the cache/ directory are only a disposable
 buffer: if they disappear, everything is computed again.
 
-Every pull of the frame gets a new photo (the least shown ones first, see selector.py):
-there is no daily change any more, and the server does not tell the frame when to
-come back — no X-OpenPaper-Sleep-Seconds is sent — the wake-up interval configured
-on the frame is the only one that counts. The button (or new batteries, which the
-firmware reports the same way) is a pull like any other. The new photo counts as
-shown; the one left is not penalised. A single-photo album has no other photo to
-serve: the frame keeps the one it shows (304).
+CHANGE_TIME selects between two modes (see config.py):
+- unset or invalid (the default): every pull of the frame gets a new photo (the
+  least shown ones first, see selector.py), and the server does not tell the frame
+  when to come back — no X-OpenPaper-Sleep-Seconds is sent — the wake-up interval
+  configured on the frame is the only one that counts. The new photo counts as
+  shown; the one left is not penalised. A single-photo album has no other photo
+  to serve: the frame keeps the one it shows (304).
+- a valid HH:MM: the daily change of 0.4.x. A new photo at that time (a slightly
+  early wake-up still counts as the new day, EARLY_TOLERANCE_MIN), and the
+  X-OpenPaper-Sleep-Seconds header tells the frame when to come back. The button
+  (or new batteries, which the firmware reports the same way) shows the next
+  photo; the new photo counts as shown, the one left is not penalised.
 
 Firmware constraint: after 10 s without an answer, or on an HTTP error, it
 replaces the photo with an error message. A frame request therefore never waits
 more than INLINE_WAIT_SECONDS; when no image is ready by then, the answer is 304
-(the frame keeps its photo) and the frame comes back at its next interval.
+(the frame keeps its photo) and the frame comes back at its next interval (in
+daily mode it is asked to come back a bit later).
 """
 from __future__ import annotations
 
@@ -41,7 +47,7 @@ from .stats import StatsStore
 
 log = logging.getLogger(__name__)
 
-RETRY_SECONDS = 300          # retry delay of the background task when Immich does not answer
+RETRY_SECONDS = 300          # retry delay when Immich does not answer; sleep asked of the frame (daily mode)
 INLINE_WAIT_SECONDS = 6.0    # longest wait for an image during a frame request (its timeout: 10 s)
 BAD_ASSET_TTL = timedelta(hours=6)   # an unreadable photo is left out for this long
 
@@ -121,6 +127,29 @@ class FrameService:
 
     def now(self) -> datetime:
         return datetime.now(self.cfg.timezone)
+
+    def _daily(self) -> bool:
+        """Is the daily change on (CHANGE_TIME set to a valid HH:MM)? Otherwise: a new photo at
+        every pull, and no X-OpenPaper-Sleep-Seconds is sent."""
+        return self.cfg.change_time is not None
+
+    def period_bounds(self, now: datetime) -> tuple[datetime, datetime]:
+        """(start of the current period, start of the next one). Daily mode only."""
+        tz = self.cfg.timezone
+        today = datetime.combine(now.date(), self.cfg.change_time, tz)
+        tolerance = timedelta(minutes=self.cfg.early_tolerance_min)
+        start = today if now + tolerance >= today else \
+            datetime.combine(now.date() - timedelta(days=1), self.cfg.change_time, tz)
+        end = datetime.combine(start.date() + timedelta(days=1), self.cfg.change_time, tz)
+        return start, end
+
+    def sleep_seconds(self, now: datetime) -> int | None:
+        """Seconds to ask the frame to sleep until the next change; None in every-pull mode."""
+        if not self._daily():
+            return None
+        _, end = self.period_bounds(now)
+        # timestamps: subtracting two datetimes of the same zone ignores DST changes
+        return int(min(86400, max(60, end.timestamp() - now.timestamp() + 30)))
 
     # ------------------------------------------------------------------ disk cache
 
@@ -336,8 +365,8 @@ class FrameService:
 
     # ------------------------------------------------------------------ frame request
 
-    def _image_reply(self, slot: Slot, bmp: bytes) -> Reply:
-        return Reply(200, bmp, {
+    def _image_reply(self, slot: Slot, bmp: bytes, sleep: int | None) -> Reply:
+        headers = {
             "Content-Type": "image/bmp",
             "ETag": slot.etag(),
             # Not a validator here (the ETag is), but the firmware needs it: when its stored
@@ -346,30 +375,36 @@ class FrameService:
             # photo is never drawn (seen with 0.1.41).
             "Last-Modified": formatdate(slot.period, usegmt=True),
             "Cache-Control": "no-cache",
-            # No X-OpenPaper-Sleep-Seconds: the frame comes back at the interval configured on it
-        })
+        }
+        if sleep is not None:  # daily mode: when the frame comes back; otherwise its own interval
+            headers["X-OpenPaper-Sleep-Seconds"] = str(sleep)
+        return Reply(200, bmp, headers)
 
     @staticmethod
-    def _not_modified(etag: str) -> Reply:
-        return Reply(304, headers={"ETag": etag})
+    def _not_modified(etag: str, sleep: int | None) -> Reply:
+        headers = {"ETag": etag}
+        if sleep is not None:  # daily mode only
+            headers["X-OpenPaper-Sleep-Seconds"] = str(sleep)
+        return Reply(304, headers=headers)
 
-    def _switch(self, ready: Slot, now: datetime) -> Reply | None:
+    def _switch(self, ready: Slot, period: int, now: datetime, button: bool = False) -> Reply | None:
         """The buffer becomes the current photo (synchronous code: atomic for asyncio)."""
         bmp = self._read_bmp("next")
         if bmp is None:  # cache wiped in the meantime
             self.next = None
             return None
         previous = self.current
-        new = Slot(ready.asset_id, ready.display, int(now.timestamp()), ready.render_key)
+        new = Slot(ready.asset_id, ready.display, period, ready.render_key)
         self._save_slot("current", new, bmp)
         self._remove(self._path("next", "json"), self._path("next", "bmp"))
         self.current, self.next = new, None
         self._count_shown(new.asset_id, now)
-        log.info("photo: %s -> %s", previous.asset_id if previous else None, new.asset_id)
+        log.info("%s: %s -> %s", "button" if button else "new photo",
+                 previous.asset_id if previous else None, new.asset_id)
         self.kick(new.display)  # the next one, for the next pull
-        return self._image_reply(new, bmp)
+        return self._image_reply(new, bmp, self.sleep_seconds(now))
 
-    async def _resend_current(self, display: str) -> Reply | None:
+    async def _resend_current(self, display: str, now: datetime) -> Reply | None:
         """The frame has no image (double press, after an error): send the current photo again.
 
         None if it is not available in time (render too slow, photo deleted…)."""
@@ -391,7 +426,7 @@ class FrameService:
                 log.warning("current photo %s not available in time (%s)", slot.asset_id,
                             f"{type(exc).__name__}: {exc}")
                 return None
-        return self._image_reply(slot, bmp)
+        return self._image_reply(slot, bmp, self.sleep_seconds(now))
 
     async def handle_frame(self, headers: dict[str, str]) -> Reply:
         h = {k.lower(): v for k, v in headers.items()}
@@ -406,25 +441,43 @@ class FrameService:
         log.info("frame: wakeup=%s battery=%smV rssi=%s etag=%s", wake,
                  h.get("x-openpaper-battery-millivolts"), h.get("x-openpaper-wifi-rssi"), shown_by_frame)
 
+        daily = self._daily()
+        period_start, _ = self.period_bounds(now) if daily else (now, now)
+        period = int(period_start.timestamp())
+        sleep = self.sleep_seconds(now)   # None in every-pull mode
+
         async with self.lock:
             # The frame is right about what it shows (local cache lost, failed download…)
             if shown_by_frame and (not self.current or (self.current.asset_id, self.current.period) != shown_by_frame):
                 self.current = Slot(shown_by_frame[0], display, shown_by_frame[1])
                 self._save_slot("current", self.current)  # the cached image is not the right one any more
 
-            # A single-photo album has no other photo to serve: the frame keeps the one it shows
-            if not self._has_alternative():
+            skip = due = False
+            if daily:
+                # Button: next photo, unless the album holds no other one.
+                # Due: the photo on display belongs to an earlier period (a new day has begun)
+                skip = wake == "button" and self.current is not None and self._has_alternative()
+                due = self.current is None or self.current.period < period
+                if not skip and not due:
+                    if shown_by_frame:
+                        return self._not_modified(self.current.etag(), sleep)
+                    reply = await self._resend_current(display, now)
+                    if reply is not None:
+                        return reply
+                    # otherwise: better move on to the next photo than show an error
+            elif not self._has_alternative():
+                # A single-photo album has no other photo to serve: the frame keeps the one it shows
                 if shown_by_frame and self.current is not None:
-                    return self._not_modified(self.current.etag())
+                    return self._not_modified(self.current.etag(), None)
                 if self.current is not None:
-                    reply = await self._resend_current(display)
+                    reply = await self._resend_current(display, now)
                     if reply is not None:
                         return reply
 
-            # Every pull gets a new photo: the buffer, if it is ready
+            # A new photo: the buffer, if it is ready
             ready = self.usable_next(display)
             if ready is not None:
-                reply = self._switch(ready, now)
+                reply = self._switch(ready, period, now, skip and not due)
                 if reply is not None:
                     return reply
 
@@ -434,16 +487,20 @@ class FrameService:
             async with self.lock:
                 ready = self.usable_next(display)
                 if ready is not None:
-                    reply = self._switch(ready, now)
+                    reply = self._switch(ready, period, now, skip and not due)
                     if reply is not None:
                         return reply
 
-        log.warning("no image ready for the frame, it comes back at its next pull")
+        if daily:
+            log.warning("no image ready for the frame, it will retry in %d s", RETRY_SECONDS)
+        else:
+            log.warning("no image ready for the frame, it comes back at its next pull")
+        retry_sleep = RETRY_SECONDS if daily else None
         if shown_by_frame:  # it keeps its photo until then
-            return self._not_modified(f'"{shown_by_frame[0]}@{shown_by_frame[1]}"')
+            return self._not_modified(f'"{shown_by_frame[0]}@{shown_by_frame[1]}"', retry_sleep)
         bmp = self._read_bmp("current") if self.current and self.current.display == display else None
         if bmp is not None:  # the current photo is better than an error message
-            return self._image_reply(self.current, bmp)
+            return self._image_reply(self.current, bmp, retry_sleep)
         return Reply(503, b"image not ready yet", {"Retry-After": str(RETRY_SECONDS)})
 
     # ------------------------------------------------------------------ status
@@ -457,7 +514,7 @@ class FrameService:
         bad = [k for k, t in self._bad.items() if datetime.now(timezone.utc) - t < BAD_ASSET_TTL]
         if bad:
             warnings.append("unreadable photos left out for 6 h: " + ", ".join(bad))
-        return {
+        data = {
             "now": now.isoformat(timespec="seconds"),
             "current": asdict(self.current) if self.current else None,
             "next": asdict(self.next) if self.next else None,
@@ -469,3 +526,7 @@ class FrameService:
                 "neverShown": sum(1 for c in cands if c.shown == 0),
             },
         }
+        if self._daily():  # when the next change falls
+            start, end = self.period_bounds(now)
+            data["period"] = [start.isoformat(timespec="minutes"), end.isoformat(timespec="minutes")]
+        return data

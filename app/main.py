@@ -50,7 +50,10 @@ async def lifespan(app: FastAPI):
         log.warning("FRAME_USER/FRAME_PASSWORD not set: access is not protected")
     immich = Immich(cfg.immich_url, cfg.immich_api_key, cfg.metadata_key)
     svc = app.state.service = FrameService(cfg, immich)
-    log.info("a new photo at every pull of the frame (time zone %s)", cfg.timezone)
+    if cfg.change_time is not None:
+        log.info("photo changes every day at %s (%s)", cfg.change_time.strftime("%H:%M"), cfg.timezone)
+    else:
+        log.info("a new photo at every pull of the frame (time zone %s)", cfg.timezone)
     if PUBLIC_URL:
         log.info("frame download URL: %s/frame.bmp", PUBLIC_URL)
     svc.kick(svc.current.display if svc.current else cfg.default_display)
