@@ -12,11 +12,12 @@ exact format of the Spectra 6 panel. The frame has nothing to compute: it downlo
 
 `CHANGE_TIME` selects between two modes:
 
-- **unset (the default): a new photo at every pull** — whatever the frame sends back, it gets a different
++ **unset (the default): a new photo at every pull** — whatever the frame sends back, it gets a different
   photo, and the wake-up interval configured on the frame is the only timer (no `X-OpenPaper-Sleep-Seconds`).
-- **`HH:MM`: the daily change of 0.4.x** — a new photo once a day at that time (a slightly early wake-up
++ **`HH:MM`: the daily change of 0.4.x** — a new photo once a day at that time (a slightly early wake-up
   counts too, `EARLY_TOLERANCE_MIN`), and the `X-OpenPaper-Sleep-Seconds` header tells the frame when to
   come back. The frame button shows the next photo.
+  
 
 - **Rotation**: the least shown photos come first, new and recent photos are preferred.
 - **Favorites**: `IMMICH_ALBUM=FAVORITES` (exact, upper case) — only photos you marked as favorite in
