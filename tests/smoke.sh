@@ -57,17 +57,24 @@ done
 [[ "$code" == "200" ]] || fail "first contact: expected 200, got $code"
 [[ "$(stat -c %s /tmp/$NAME.bmp)" == "960118" ]] || fail "BMP size"
 [[ "$(head -c 2 /tmp/$NAME.bmp)" == "BM" ]] || fail "BMP signature"
-grep -qi '^x-openpaper-sleep-seconds: [0-9]' /tmp/$NAME.h || fail "no sleep header"
+if grep -qi '^x-openpaper-sleep-seconds:' /tmp/$NAME.h; then fail "the server must not send X-OpenPaper-Sleep-Seconds"; fi
 ETAG=$(grep -i '^etag:' /tmp/$NAME.h | cut -d' ' -f2- | tr -d '\r')
-ok "first contact: 200, 1200x1600 BMP, ETag $ETAG"
+ok "first contact: 200, 1200x1600 BMP, ETag $ETAG, no sleep header"
 
-code=$(curl -s "${H[@]}" -H "X-OpenPaper-Wakeup: timer" -H "If-None-Match: $ETAG" -o /dev/null -w '%{http_code}' "$URL/frame.bmp")
-[[ "$code" == "304" ]] || fail "same day: expected 304, got $code"
-ok "same day: 304"
+code=""
+NEWTAG=""
+for _ in $(seq 10); do  # the next photo may still be rendering
+    code=$(curl -s "${H[@]}" -H "X-OpenPaper-Wakeup: timer" -H "If-None-Match: $ETAG" -D /tmp/$NAME.h2 -o /dev/null -w '%{http_code}' "$URL/frame.bmp")
+    NEWTAG=$(grep -i '^etag:' /tmp/$NAME.h2 | cut -d' ' -f2- | tr -d '\r' || true)
+    [[ "$code" == "200" && -n "$NEWTAG" && "$NEWTAG" != "$ETAG" ]] && break
+    sleep 1
+done
+[[ "$code" == "200" && -n "$NEWTAG" && "$NEWTAG" != "$ETAG" ]] || fail "pull with ETag: expected a new photo, got $code ($NEWTAG)"
+ok "pull with ETag: a new photo (every pull gets one)"
 
-code=$(curl -s "${H[@]}" -H "X-OpenPaper-Wakeup: button" -H "If-None-Match: $ETAG" -D /tmp/$NAME.h2 -o /dev/null -w '%{http_code}' "$URL/frame.bmp")
+code=$(curl -s "${H[@]}" -H "X-OpenPaper-Wakeup: button" -H "If-None-Match: $NEWTAG" -D /tmp/$NAME.h3 -o /dev/null -w '%{http_code}' "$URL/frame.bmp")
 [[ "$code" == "200" ]] || fail "button: expected 200, got $code"
-grep -qi "^etag: $ETAG" /tmp/$NAME.h2 && fail "button: same photo"
+grep -qi "^etag: $NEWTAG" /tmp/$NAME.h3 && fail "button: same photo"
 ok "button: next photo"
 
 sleep 2

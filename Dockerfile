@@ -19,7 +19,7 @@ COPY start.sh .
 RUN chmod +x start.sh && python -m compileall -q app
 
 LABEL org.opencontainers.image.title="immich-openpaper" \
-      org.opencontainers.image.description="One photo a day from Immich, pre-dithered for paperlesspaper OpenPaper E Ink frames" \
+      org.opencontainers.image.description="Immich photos on a paperlesspaper OpenPaper E Ink frame: a new photo at every pull, or daily at CHANGE_TIME" \
       org.opencontainers.image.licenses="MIT"
 
 EXPOSE 8000

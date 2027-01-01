@@ -42,6 +42,8 @@ class Config:
         self.data_dir = os.environ.get("DATA_DIR") or "/app/data"
         self._file = read_env_file(os.path.join(self.data_dir, "env"))
         self._problems: list[str] = []
+        # Values that are invalid but not fatal: reported in the log by main.py, never a 503
+        self.ignored: list[str] = []
         get, c = self._get, self._conv
 
         # --- Immich ---
@@ -58,10 +60,12 @@ class Config:
         self.frame_user = get("FRAME_USER") or ""
         self.frame_password = get("FRAME_PASSWORD") or ""
 
-        # --- Schedule ---
+        # --- Time ---
         # TIMEZONE rather than TZ: the platform may set TZ in the container
         self.timezone = c("TIMEZONE", "UTC", ZoneInfo)
-        self.change_time = c("CHANGE_TIME", "02:00", time.fromisoformat)
+        # CHANGE_TIME=HH:MM selects the daily change (the original behaviour, with the
+        # X-OpenPaper-Sleep-Seconds header). Unset or invalid: a new photo at every pull.
+        self.change_time = self._optional_time("CHANGE_TIME")
         # A slightly early wake-up (the ESP32 clock drifts) still counts as the new day
         self.early_tolerance_min = c("EARLY_TOLERANCE_MIN", "20", int)
 
@@ -104,6 +108,19 @@ class Config:
             except Exception:
                 self._problems.append(f"invalid {name}={raw!r}")
         return conv(default)
+
+    def _optional_time(self, name: str) -> time | None:
+        """An HH:MM setting, or None when unset or invalid: an invalid value is collected in
+        self.ignored (logged by main.py once logging is configured) and must not stop the app —
+        an invalid CHANGE_TIME simply means "a new photo at every pull"."""
+        raw = self._get(name)
+        if raw is None:
+            return None
+        try:
+            return time.fromisoformat(raw)
+        except ValueError:
+            self.ignored.append(f"invalid {name}={raw!r}: ignored")
+            return None
 
     def check(self) -> list[str]:
         problems = list(self._problems)

@@ -13,6 +13,7 @@ if [[ ! -f /app/data/env ]]; then
 # Restart the app after editing this file.
 
 # Immich server URL, API key (see the README for the permissions) and album name or id
+# (or FAVORITES, exact and upper case, for only photos marked as favorite)
 IMMICH_URL=https://immich.example.com
 IMMICH_API_KEY=
 IMMICH_ALBUM=Photo frame
@@ -21,9 +22,13 @@ IMMICH_ALBUM=Photo frame
 FRAME_USER=frame
 FRAME_PASSWORD=${frame_password}
 
-# Time zone (e.g. Europe/Paris) and time of the daily change
+# Time zone (e.g. Europe/Paris)
 TIMEZONE=UTC
-CHANGE_TIME=02:00
+
+# Optional: daily change (the behaviour up to 0.4.x). Set CHANGE_TIME to HH:MM to get a new
+# photo once a day at that time, with X-OpenPaper-Sleep-Seconds; leave it unset (or invalid)
+# for a new photo at every pull of the frame.
+#CHANGE_TIME=02:00
 TEMPLATE
 fi
 

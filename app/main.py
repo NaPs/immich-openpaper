@@ -21,7 +21,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 from .config import Config
-from .immich import Immich
+from .immich import FAVORITES, Immich
 from .render import DISPLAY_SIZES, simulate_png
 from .service import FrameService
 
@@ -32,6 +32,8 @@ logging.basicConfig(level=cfg.log_level if cfg.log_level in logging.getLevelName
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # otherwise one line per Immich request
 log = logging.getLogger("immich-openpaper")
+for message in cfg.ignored:  # invalid but not fatal (e.g. CHANGE_TIME=25:00): logged, never a 503
+    log.warning(message)
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 # Public URL of the app: set by Cloudron, or by hand elsewhere (only used in messages)
 PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("CLOUDRON_APP_ORIGIN") or "").rstrip("/")
@@ -50,7 +52,14 @@ async def lifespan(app: FastAPI):
         log.warning("FRAME_USER/FRAME_PASSWORD not set: access is not protected")
     immich = Immich(cfg.immich_url, cfg.immich_api_key, cfg.metadata_key)
     svc = app.state.service = FrameService(cfg, immich)
-    log.info("photo changes every day at %s (%s)", cfg.change_time.strftime("%H:%M"), cfg.timezone)
+    if cfg.immich_album == FAVORITES:
+        log.info("serving: the photos marked as favorite in Immich")
+    else:
+        log.info("serving: album %r", cfg.immich_album)
+    if cfg.change_time is not None:
+        log.info("photo changes every day at %s (%s)", cfg.change_time.strftime("%H:%M"), cfg.timezone)
+    else:
+        log.info("a new photo at every pull of the frame (time zone %s)", cfg.timezone)
     if PUBLIC_URL:
         log.info("frame download URL: %s/frame.bmp", PUBLIC_URL)
     svc.kick(svc.current.display if svc.current else cfg.default_display)

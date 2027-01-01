@@ -1,6 +1,6 @@
 # immich-openpaper
 
-One photo a day from an [Immich](https://immich.app) album on a [paperlesspaper](https://paperlesspaper.de)
+Photos from an [Immich](https://immich.app) album on a [paperlesspaper](https://paperlesspaper.de)
 OpenPaper E Ink frame running the
 [offline firmware](https://github.com/paperlesspaper/paperlesspaper-firmware-offline).
 Packaged for [Cloudron](https://www.cloudron.io), also runs with plain Docker.
@@ -8,15 +8,22 @@ Packaged for [Cloudron](https://www.cloudron.io), also runs with plain Docker.
 ![Photo and simulated E Ink panel](docs/screenshot.png)
 
 The server picks the photo, crops it around the faces found by Immich, tone maps it and dithers it to the
-exact format of the Spectra 6 panel. The frame has nothing to compute: it downloads the image, shows it and
-goes back to sleep until the next change. **One wake-up a day**, for the longest battery life.
+exact format of the Spectra 6 panel. The frame has nothing to compute: it downloads the image and shows it.
 
-- **Daily change** at a fixed time (`CHANGE_TIME`, 2:00 by default).
 - **Rotation**: the least shown photos come first, new and recent photos are preferred.
-- **Frame button = next photo**: handy to try the rendering on the panel without waiting for the next day.
+- **Favorites**: `IMMICH_ALBUM=FAVORITES` (exact, upper case) — only photos you marked as favorite in
+  Immich take part; an album named `favorites` keeps working, an album named `FAVORITES` is picked by its id.
 - **Shared albums**: the photos of every member of the album take part; the Immich API key is read-only.
 - **No database**: the counters live in a small JSON file, `/app/data/stats.json`, part of the app backups.
-- **Pre-rendered buffer**: tomorrow's photo is ready in advance; the frame gets it in milliseconds.
+- **Pre-rendered buffer**: the next photo is ready in advance; every pull is served in milliseconds.
+
+`CHANGE_TIME` selects between two modes:
+
+- **unset (the default): a new photo at every pull** — whatever the frame sends back, it gets a different
+  photo, and the wake-up interval configured on the frame is the only timer (no `X-OpenPaper-Sleep-Seconds`).
+- **`HH:MM`: the daily change of 0.4.x** — a new photo once a day at that time (a slightly early wake-up
+  counts too, `EARLY_TOLERANCE_MIN`), and the `X-OpenPaper-Sleep-Seconds` header tells the frame when to
+  come back. The frame button shows the next photo.
 
 Works with the 7.3" (800×480) and 13.3" (1200×1600) frames.
 Not affiliated with Immich, FUTO or paperlesspaper.
@@ -29,18 +36,15 @@ Everything relies on what the offline firmware already does (see its README and 
 | :--- | :--- |
 | Downloads `downloadUrl` at every wake-up (10 s timeout, optional HTTP Basic Auth) | `https://frame.example.com/frame.bmp` |
 | A 4-bit BMP of the exact panel size is shown as is, without processing | That is what the server produces (800×480 or 1200×1600) |
-| Sends the received `ETag` back in `If-None-Match`; a `304` avoids any refresh of the panel | The ETag holds the asset id and the period: the frame tells the server what it shows |
-| Response header `X-OpenPaper-Sleep-Seconds` (60 to 86400) | The frame sleeps until the next change: **one wake-up a day** |
-| Request header `X-OpenPaper-Wakeup: button` | Press on the button = next photo (a power loss sends `button` too) |
+| Sends the received `ETag` back in `If-None-Match`; a `304` avoids any refresh of the panel | The ETag holds the asset id and when it was switched to: the frame tells the server what it shows |
+| Response header `X-OpenPaper-Sleep-Seconds` (60 to 86400), honoured when present | Sent in daily mode (`CHANGE_TIME`), not sent otherwise: the wake-up interval configured on the frame is the only timer |
+| Request header `X-OpenPaper-Wakeup: button` | Press on the button = next photo (a power loss sends `button` too), in daily mode |
 | Request header `X-OpenPaper-Display: epd7/epd13` | The server adapts to the panel |
 | Battery, Wi-Fi and version headers | Logged, and shown in `/status` |
 
-A wake-up slightly ahead of time (the ESP32 clock drifts) is accepted: up to `EARLY_TOLERANCE_MIN` minutes
-before the change, it already counts as the next day.
-
 On an HTTP error, or without an answer within 10 s, the firmware **replaces the photo with an error message**.
 The server therefore never keeps the frame waiting more than 6 s: when no image is ready (Immich unavailable…),
-it answers `304` (the frame keeps its photo) and asks the frame to come back 5 minutes later.
+it answers `304` (the frame keeps its photo) and the frame comes back at its next pull.
 
 ## Requirements
 
@@ -106,7 +110,9 @@ In the Web UI of the offline firmware (*Gerät* tab, over Bluetooth):
 - Wi-Fi
 - **Download-URL**: `https://frame.example.com/frame.bmp` (up to 128 characters, `https://`)
 - **HTTP-Auth Benutzername / Passwort**: `FRAME_USER` / `FRAME_PASSWORD`
-- **Aktualisierungs-Intervall**: `86400` (only a safety net: the server sets the wake-up time)
+- **Aktualisierungs-Intervall**: how often the frame pulls a new photo (e.g. `3600` for one hour). Without
+  `CHANGE_TIME` this is the only interval; with `CHANGE_TIME` the server asks the frame to come back at the
+  daily change, but the interval still applies between pulls
 
 The **Prüfen** button checks that the frame accepts the image.
 
@@ -116,11 +122,11 @@ The **Prüfen** button checks that the frame accepts the image.
 | :--- | :--- | :--- |
 | `IMMICH_URL` | | Immich URL, e.g. `https://immich.example.com` |
 | `IMMICH_API_KEY` | | API key (see above) |
-| `IMMICH_ALBUM` | | Album name or id |
+| `IMMICH_ALBUM` | | Album name or id — or `FAVORITES` (exact, upper case) for only photos marked as favorite in Immich |
 | `FRAME_USER`, `FRAME_PASSWORD` | | HTTP Basic Auth of the frame (and of `/status`, `/preview`) |
 | `TIMEZONE` | `UTC` | Time zone, e.g. `Europe/Paris` (not `TZ`, which the platform may set) |
-| `CHANGE_TIME` | `02:00` | Time of the daily change |
-| `EARLY_TOLERANCE_MIN` | `20` | Accepted early wake-up |
+| `CHANGE_TIME` | *(unset)* | `HH:MM`: daily change (the 0.4.x behaviour, with `X-OpenPaper-Sleep-Seconds`). Unset or invalid: a new photo at every pull |
+| `EARLY_TOLERANCE_MIN` | `20` | Daily mode: a wake-up this many minutes early still counts as the new day (ESP32 clock drift) |
 | `FRESH_DAYS` | `30` | Maximum age of a prioritised new photo |
 | `RECENCY_HALF_LIFE_DAYS` | `60` | Half-life of the recency bonus |
 | `RECENCY_FLOOR` | `0.05` | Minimum weight of old photos |
@@ -150,7 +156,7 @@ The **Prüfen** button checks that the frame accepts the image.
 1. **Rotation**: only the photos shown fewer times than the minimum + `ROTATION_WINDOW` are candidates: the
    whole album goes by before a photo comes back.
 2. **New photos**: among them, a never shown photo taken less than `FRESH_DAYS` days ago wins, the most recent
-   first. A photo taken yesterday and added to the album shows up at the next change.
+   first. A photo taken yesterday and added to the album shows up at the next pull.
 3. **Recency**: otherwise, a draw weighted by the age of the photo (half-life `RECENCY_HALF_LIFE_DAYS`,
    floor `RECENCY_FLOOR`).
 4. **Orientation**: a landscape photo on a portrait frame (or the other way round) weighs less
@@ -191,9 +197,11 @@ prepared instead.
 - **A single process**: the buffer and the lock live in memory; do not run several workers or replicas.
 - `/app/data/cache` is only a buffer: it can be emptied, everything is computed again (the frame sends back the
   ETag of what it shows). `/app/data/stats.json` is state (the counters): keep it in the backups.
-- **The frame button shows the next photo**, for the rest of the day; the daily change still happens at
-  `CHANGE_TIME`. The new photo counts as shown, the one left is not penalised. If no photo is ready within a few
-  seconds (Immich unavailable, presses too close together), the frame keeps its photo: press again a bit later.
+- **Every pull shows the next photo** (without `CHANGE_TIME`) — the button (or new batteries, which the
+  firmware reports the same way) is a pull like any other. The new photo counts as shown, the one left is not
+  penalised. If no photo is ready within a few seconds (Immich unavailable, pulls too close together), the
+  frame keeps its photo: it comes back at its next interval. With `CHANGE_TIME` set, the photo changes once a
+  day instead, and the button is the only way to get the next photo early.
 - A single press also opens the Bluetooth setup mode of the frame; without a connection within 30 s, the frame
   downloads. A **double press** forces the download.
 - The firmware reports a **power loss** (new batteries) with the same wake-up reason as a press
