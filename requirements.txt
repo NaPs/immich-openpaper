@@ -1,6 +1,6 @@
 # Pinned versions, tested together: a rebuild gives the same image (Dependabot proposes updates).
-fastapi==0.165.2
-uvicorn==0.55.0
+fastapi==0.170.1
+uvicorn==0.58.0
 httpx==0.29.0
 pillow==13.0.0
-numpy==2.5.5
+numpy==2.6.0
