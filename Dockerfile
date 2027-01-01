@@ -1,6 +1,6 @@
 # Cloudron base image for Python apps: pinned by dated tag and digest (Dependabot keeps it current).
 # Its layers are shared with other apps on a Cloudron server; the image also runs with plain Docker.
-FROM cloudron/python-base:3.14-20261023@sha256:764b53a556b9c899a051cdb34cd984539454e6f17545ca01b72f7b187553b09d
+FROM cloudron/python-base:3.14-20261218@sha256:3e564b00d599101a4e66d41aad89fa11fb6c61355754bbd111ecc8ff92d80309
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
