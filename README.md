@@ -10,21 +10,20 @@ Packaged for [Cloudron](https://www.cloudron.io), also runs with plain Docker.
 The server picks the photo, crops it around the faces found by Immich, tone maps it and dithers it to the
 exact format of the Spectra 6 panel. The frame has nothing to compute: it downloads the image and shows it.
 
-`CHANGE_TIME` selects between two modes:
-
-+ **unset (the default): a new photo at every pull** — whatever the frame sends back, it gets a different
-  photo, and the wake-up interval configured on the frame is the only timer (no `X-OpenPaper-Sleep-Seconds`).
-+ **`HH:MM`: the daily change of 0.4.x** — a new photo once a day at that time (a slightly early wake-up
-  counts too, `EARLY_TOLERANCE_MIN`), and the `X-OpenPaper-Sleep-Seconds` header tells the frame when to
-  come back. The frame button shows the next photo.
-  
-
 - **Rotation**: the least shown photos come first, new and recent photos are preferred.
 - **Favorites**: `IMMICH_ALBUM=FAVORITES` (exact, upper case) — only photos you marked as favorite in
   Immich take part; an album named `favorites` keeps working, an album named `FAVORITES` is picked by its id.
 - **Shared albums**: the photos of every member of the album take part; the Immich API key is read-only.
 - **No database**: the counters live in a small JSON file, `/app/data/stats.json`, part of the app backups.
 - **Pre-rendered buffer**: the next photo is ready in advance; every pull is served in milliseconds.
+
+`CHANGE_TIME` selects between two modes:
+
+- **unset (the default): a new photo at every pull** — whatever the frame sends back, it gets a different
+  photo, and the wake-up interval configured on the frame is the only timer (no `X-OpenPaper-Sleep-Seconds`).
+- **`HH:MM`: the daily change of 0.4.x** — a new photo once a day at that time (a slightly early wake-up
+  counts too, `EARLY_TOLERANCE_MIN`), and the `X-OpenPaper-Sleep-Seconds` header tells the frame when to
+  come back. The frame button shows the next photo.
 
 Works with the 7.3" (800×480) and 13.3" (1200×1600) frames.
 Not affiliated with Immich, FUTO or paperlesspaper.
